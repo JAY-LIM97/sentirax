@@ -51,10 +51,8 @@ echo "[5/6] Checking .env file..."
 if [ ! -f "$PROJECT_DIR/.env" ]; then
     echo "  .env file not found, creating template..."
     cat > "$PROJECT_DIR/.env" << 'ENV'
-HT_API_KEY=your_real_api_key
-HT_API_SECRET_KEY=your_real_api_secret
-HT_API_FK_KEY=your_paper_api_key
-HT_API_FK_SECRET_KEY=your_paper_api_secret
+PAPER_TRADING=true
+# TOSS_KEY_FILE=/path/outside/repo/toss.txt
 ENV
     echo "  Created .env template. Please edit it with: nano $PROJECT_DIR/.env"
 else

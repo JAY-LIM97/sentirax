@@ -1,51 +1,28 @@
 """
-Sentirax 자동매매 봇
+Sentirax 미국 스윙 봇
 
-🎯 목적:
-- ML 모델 예측 → 실제 매매 자동화
-- 모의투자로 안전하게 테스트
-- TOP 10 종목 자동 관리
+1. 저장된 ML 모델 로드 → 2. 최신 데이터 수집 → 3. 종목별 신호 예측
+4. 매도 신호 종목은 보유 전량 매도, 매수 신호 종목은 확률 높은 순으로 매수
 
-📊 동작 방식:
-1. 저장된 ML 모델 로드
-2. 최신 시장 데이터 수집
-3. 각 종목별 매수/매도 신호 예측
-4. API로 실제 주문 실행
-5. 결과 로깅
+기본은 모의 계좌, PAPER_TRADING=false일 때만 실주문
+⚠️ 매도는 같은 계좌에 있는 개인 보유분까지 전부 판다.
 """
 
-import sys
 import os
-import io
-import json
 import pickle
-import platform
-
-# Windows 한글/이모지 출력 설정
-if platform.system() == 'Windows':
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')
+import sys
+import traceback
+from datetime import datetime, timedelta
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pandas as pd
-import numpy as np
 import yfinance as yf
-from datetime import datetime, timedelta
 
+from core.broker import confirm_orders, create_broker, is_paper_trading
 from core.feature_engineer import FeatureEngineer
-from core.kis_trading_api import KISTradingAPI
-
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def load_strategy_config() -> dict:
-    """strategy.json 실시간 로드"""
-    config_path = os.path.join(PROJECT_ROOT, 'config', 'strategy.json')
-    if os.path.exists(config_path):
-        with open(config_path) as f:
-            return json.load(f)
-    return {}
+from core.strategy import load_strategy_config
+from core.swing_orders import run_swing_orders
 
 # 해외 스윙 40개 유니버스 (500일 백테스팅 대상)
 TOP20_TICKERS = [
@@ -71,37 +48,14 @@ TOP20_TICKERS = [
 class AutoTradingBot:
     """자동매매 봇"""
 
-    def __init__(self, paper_trading: bool = True, account_no: str = None):
-        """
-        Args:
-            paper_trading: True면 모의투자
-            account_no: 계좌번호 8자리
-        """
-        self.paper_trading = paper_trading
-        self.account_no = account_no
-
-        # KIS API 초기화
+    def __init__(self, api=None):
         print("=" * 70)
-        print("🤖 Sentirax 자동매매 봇 초기화")
+        print("🤖 Sentirax 미국 스윙 봇")
         print("=" * 70)
-
-        self.api = KISTradingAPI(paper_trading=paper_trading)
-
-        # 인증
-        if not self.api.authenticate():
-            raise Exception("API 인증 실패!")
-
-        # 계좌 설정
-        if account_no:
-            self.api.set_account(account_no, "01")
-
-        # 모델 저장 경로
+        self.api = api or create_broker()
+        self.paper_trading = self.api.paper_trading
         self.models_dir = os.path.join(os.path.dirname(__file__), '..', 'models')
-
-        # Feature Engineer
         self.engineer = FeatureEngineer(label_threshold=1.0)
-
-        print("\n✅ 봇 초기화 완료!")
 
     def load_model(self, ticker: str) -> dict:
         """
@@ -289,214 +243,83 @@ class AutoTradingBot:
             'sell_probability': probability[0]
         }
 
-    def _calc_swing_qty(self, price: float, buy_prob: float) -> int:
-        """스윙 매수 수량 계산 (잔고 × 배분 비율 기반)"""
-        config = load_strategy_config()
-        alloc = config.get('allocation', {})
-        swing_pct = alloc.get('swing_pct', 0.30)
-        per_trade_pct = alloc.get('swing_per_trade_pct', 0.30)
-        strong_threshold = alloc.get('strong_signal_threshold', 0.70)
-        strong_pct = alloc.get('strong_signal_swing_pct', 0.50)
-
-        # 강한 신호 → per_trade 비율 자동 상향
-        if buy_prob >= strong_threshold:
-            per_trade_pct = min(strong_pct, 1.0)
-
-        # API 잔고 조회 시도
-        summary = self.api.get_account_summary()
-        if summary and summary.get('total_usd', 0) > 0:
-            total_usd = summary['total_usd']
-        else:
-            total_usd = float(alloc.get('account_balance_usd', 0))
-
-        if total_usd > 0 and price > 0:
-            budget = total_usd * swing_pct * per_trade_pct
-            qty = max(1, int(budget / price))
-            label = "강한" if buy_prob >= strong_threshold else "기본"
-            print(f"    [{label}신호] ${total_usd:,.0f}×{swing_pct:.0%}×{per_trade_pct:.0%}/${price:.2f} = {qty}주")
-            return qty
-
-        return config.get('swing', {}).get('order_quantity', 1)
-
-    def execute_trade(self, ticker: str, signal: int, price: float, quantity: int = 1):
-        """
-        실제 매매 실행
-
-        Args:
-            ticker: 종목 티커
-            signal: 0(매도) or 1(매수)
-            price: 현재가
-            quantity: 수량
-
-        Returns:
-            주문 결과
-        """
-        if signal == 1:
-            result = self.api.order_buy(ticker, quantity, price=price)
-        else:
-            result = self.api.order_sell(ticker, quantity, price=price)
-
-        return result
+    def latest_price(self, ticker: str):
+        try:
+            df = yf.Ticker(ticker).history(period='1d', interval='1m')
+            return None if df.empty else float(df['Close'].iloc[-1])
+        except Exception as e:
+            print(f"  {ticker} 시세 오류: {e}")
+            return None
 
     def run_once(self, tickers: list = None, execute: bool = False):
-        """
-        한 번 실행 (전략 설정 반영)
-        """
+        """1회 실행. execute=False면 예측만 한다."""
         config = load_strategy_config()
-        swing_cfg = config.get('swing', {})
-        risk_cfg = config.get('risk', {})
+        cfg = config.get('swing', {})
+        alloc = config.get('allocation', {})
 
-        # 긴급 정지
-        if risk_cfg.get('stop_all_trading', False):
+        if config.get('risk', {}).get('stop_all_trading', False):
             print("\n  !! EMERGENCY STOP - stop_all_trading=true")
             return
-
-        if not swing_cfg.get('enabled', True):
+        if not cfg.get('enabled', True):
             print("\n  !! Swing trading disabled in strategy.json")
             return
 
-        if tickers is None:
-            tickers = TOP20_TICKERS
-
-        # 전략 설정 반영
-        min_prob = swing_cfg.get('min_probability', 0.55)
-        order_qty = swing_cfg.get('order_quantity', 1)
-        disabled = [t.upper() for t in swing_cfg.get('disabled_tickers', [])]
-        forced_buy = [t.upper() for t in swing_cfg.get('forced_buy_tickers', [])]
-        forced_sell = [t.upper() for t in swing_cfg.get('forced_sell_tickers', [])]
-
-        # 비활성 종목 제외
-        tickers = [t for t in tickers if t not in disabled]
-
-        print("\n\n" + "=" * 70)
-        print("Swing Trading Bot (strategy.json live)")
-        print("=" * 70)
-        print(f"  Tickers: {len(tickers)} | MinProb: {min_prob} | Qty: {order_qty}")
-        if disabled:
-            print(f"  Disabled: {disabled}")
-        if forced_buy:
-            print(f"  Forced BUY: {forced_buy}")
-        if forced_sell:
-            print(f"  Forced SELL: {forced_sell}")
-        print()
+        min_prob = cfg.get('min_probability', 0.55)
+        disabled, forced_buy, forced_sell = (
+            [t.upper() for t in cfg.get(key, [])]
+            for key in ('disabled_tickers', 'forced_buy_tickers', 'forced_sell_tickers'))
+        tickers = [t for t in (tickers or TOP20_TICKERS) if t not in disabled]
+        print(f"\n  종목 {len(tickers)}개 | 최소 확률 {min_prob} | "
+              f"강제 매수 {forced_buy} | 강제 매도 {forced_sell} | 제외 {disabled}")
 
         results = []
-
-        # 강제 매수 처리
-        for ticker in forced_buy:
-            if execute:
-                print(f"\n  FORCED BUY: {ticker}")
-                try:
-                    current_price = yf.Ticker(ticker).history(period='1d', interval='1m')['Close'].iloc[-1]
-                except Exception:
-                    current_price = 0
-                if current_price > 0:
-                    forced_qty = self._calc_swing_qty(current_price, 0.55)
-                    self.api.order_buy(ticker, forced_qty, price=current_price)
-                else:
-                    print(f"    Failed to get price for {ticker}, skipping")
-
-        # 강제 매도 처리
-        for ticker in forced_sell:
-            if execute:
-                print(f"\n  FORCED SELL: {ticker}")
-                try:
-                    current_price = yf.Ticker(ticker).history(period='1d', interval='1m')['Close'].iloc[-1]
-                except Exception:
-                    current_price = 0
-                if current_price > 0:
-                    self.api.order_sell(ticker, order_qty, price=current_price)
-                else:
-                    print(f"    Failed to get price for {ticker}, skipping")
-
         for ticker in tickers:
             try:
                 prediction = self.predict_signal(ticker)
-
                 if prediction:
                     results.append(prediction)
-
-                    if execute and prediction['buy_probability'] >= min_prob:
-                        print(f"\n  Executing order...")
-                        dynamic_qty = self._calc_swing_qty(
-                            prediction['price'], prediction['buy_probability']
-                        )
-                        order_result = self.execute_trade(
-                            ticker,
-                            prediction['signal'],
-                            prediction['price'],
-                            quantity=dynamic_qty
-                        )
-
-                        if order_result:
-                            print(f"  Order success!")
-                        else:
-                            print(f"  Order failed")
-
             except Exception as e:
                 print(f"\n❌ {ticker} 오류: {e}")
-                import traceback
                 traceback.print_exc()
 
-        # 요약
-        print("\n\n" + "=" * 70)
-        print("📊 실행 결과 요약")
-        print("=" * 70)
+        if execute:
+            swing_pct = alloc.get('swing_pct', 0.30)
+            normal = swing_pct * alloc.get('swing_per_trade_pct', 0.30)
+            strong = swing_pct * alloc.get('strong_signal_swing_pct', 0.50)
+            strong_prob = alloc.get('strong_signal_threshold', 0.70)
 
-        if results:
-            buy_signals = [r for r in results if r['signal'] == 1]
-            sell_signals = [r for r in results if r['signal'] == 0]
-
-            print(f"\n🟢 매수 신호 ({len(buy_signals)}개):")
-            for r in buy_signals:
-                print(f"  - {r['ticker']:6s}: ${r['price']:8.2f} (확률: {r['buy_probability']*100:.1f}%)")
-
-            print(f"\n🔴 매도 신호 ({len(sell_signals)}개):")
-            for r in sell_signals:
-                print(f"  - {r['ticker']:6s}: ${r['price']:8.2f} (확률: {r['sell_probability']*100:.1f}%)")
+            sells = [(t, self.latest_price(t)) for t in forced_sell]
+            sells += [(r['ticker'], r['price']) for r in results
+                      if r['signal'] == 0 and r['sell_probability'] >= min_prob
+                      and r['ticker'] not in forced_sell]
+            buys = [(t, self.latest_price(t), normal) for t in forced_buy if t not in forced_sell]
+            buys += [(r['ticker'], r['price'],
+                      strong if r['buy_probability'] >= strong_prob else normal)
+                     for r in sorted(results, key=lambda r: -r['buy_probability'])
+                     if r['signal'] == 1 and r['buy_probability'] >= min_prob
+                     and r['ticker'] not in forced_sell + forced_buy]
+            run_swing_orders(self.api, 'US',
+                             [s for s in sells if s[1]], [b for b in buys if b[1]],
+                             set(TOP20_TICKERS) | set(tickers) | set(forced_buy),
+                             cfg.get('max_positions', 14), alloc.get('cash_buffer_pct', 0.15))
 
         print("\n" + "=" * 70)
-        print("✨ 자동매매 봇 실행 완료!")
+        print("📊 신호 요약")
         print("=" * 70)
+        for value, label, key in ((1, '🟢 매수', 'buy_probability'), (0, '🔴 매도', 'sell_probability')):
+            matching = [r for r in results if r['signal'] == value]
+            print(f"\n{label} 신호 ({len(matching)}개):")
+            for r in matching:
+                print(f"  - {r['ticker']:6s}: ${r['price']:8.2f} (확률: {r[key] * 100:.1f}%)")
 
 
 def main():
-    """메인 함수"""
-
-    print("\n" + "=" * 70)
-    print("Sentirax v2.0 - TOP 20 500-day Model Trading Bot")
-    print("=" * 70)
-    print("\n  Mode: Paper Trading (Mock)")
-    print(f"  Tickers: {len(TOP20_TICKERS)} stocks (500-day backtested)")
-    print(f"  Stocks: {', '.join(TOP20_TICKERS)}")
-    print("  Order: Market price, 1 share each")
-    print("  Note: Orders execute only during US market hours")
-    print()
-
-    # 사용자 확인
-    confirm = input("Execute? (yes/no): ").strip().lower()
-
-    if confirm != 'yes':
-        print("\nCancelled.")
+    print(f"\nSentirax 미국 스윙 봇 — {'모의 계좌' if is_paper_trading() else '🚨 실전 계좌'}")
+    print(f"  종목 {len(TOP20_TICKERS)}개, 미국 정규장에만 주문합니다.")
+    if not confirm_orders():
+        print("\n취소했습니다.")
         return
-
-    print("\nStarting...\n")
-
-    # 봇 초기화 (모의투자)
-    bot = AutoTradingBot(
-        paper_trading=True,
-        account_no="50163140"
-    )
-
-    # 실제 매매 실행
-    bot.run_once(tickers=TOP20_TICKERS, execute=True)
-
-    # 결과 로그 저장
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_file = os.path.join(os.path.dirname(__file__), '..', 'results', f'trading_log_{timestamp}.txt')
-    os.makedirs(os.path.dirname(log_file), exist_ok=True)
-
-    print(f"\n📝 로그 저장: {log_file}")
+    AutoTradingBot().run_once(execute=True)
 
 
 if __name__ == "__main__":

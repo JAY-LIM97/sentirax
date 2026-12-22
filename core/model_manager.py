@@ -208,7 +208,7 @@ class PerformanceTracker:
                 scores[key] = score_data
 
         # 저장
-        with open(self.model_scores_file, 'w') as fp:
+        with open(self.model_scores_file, 'w', encoding='utf-8') as fp:
             json.dump(scores, fp, indent=2)
 
         return scores
@@ -239,7 +239,7 @@ class PerformanceTracker:
 
         # 모델 점수
         if os.path.exists(self.model_scores_file):
-            with open(self.model_scores_file) as fp:
+            with open(self.model_scores_file, encoding='utf-8') as fp:
                 scores = json.load(fp)
 
             if scores:
@@ -529,13 +529,13 @@ class ModelAutoSwitcher:
     def load_config(self) -> dict:
         """활성 모델 설정 로드"""
         if os.path.exists(self.config_file):
-            with open(self.config_file) as f:
+            with open(self.config_file, encoding='utf-8') as f:
                 return json.load(f)
         return {}
 
     def save_config(self, config: dict):
         """활성 모델 설정 저장"""
-        with open(self.config_file, 'w') as f:
+        with open(self.config_file, 'w', encoding='utf-8') as f:
             json.dump(config, f, indent=2)
 
     def evaluate_and_switch(self, tracker: PerformanceTracker) -> dict:

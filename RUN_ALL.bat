@@ -1,34 +1,34 @@
 @echo off
 chcp 65001 > nul
 cls
+cd /d "%~dp0"
 
 echo ========================================================================
-echo Sentirax Trading System - ALL BOTS
+echo Sentirax - Swing and Scalping
 echo ========================================================================
 echo.
 echo Current Time: %date% %time%
 echo.
-echo [1] Swing Trading  - TOP 20 stocks (14 models, 500-day backtested)
-echo [2] Scalping Bot    - Surging stocks (11 models, 1-min intraday)
+if /i "%PAPER_TRADING%"=="false" (
+    echo *** LIVE MODE: REAL orders to Toss Securities ***
+) else (
+    echo Mode: PAPER unless .env sets PAPER_TRADING=false
+)
+echo Both bots run in separate windows and share one account.
 echo.
-echo Both will run simultaneously in separate windows.
-echo.
-echo Press any key to launch...
+echo Press any key to continue...
 pause > nul
 
-cd /d "%~dp0"
+set "VENV=.venv"
+if not exist "%VENV%\Scripts\python.exe" set "VENV=venv"
+if not exist "%VENV%\Scripts\python.exe" (
+    echo Virtual environment not found. See README.md Setup.
+    pause
+    exit /b 1
+)
 
-REM Launch Swing Trading in new window
-start "Sentirax - Swing Trading" cmd /k "chcp 65001 > nul && cd /d "%~dp0" && call venv\Scripts\activate.bat && python scripts\auto_trading_bot.py && pause"
-
-REM Wait 3 seconds to avoid API token conflict
-timeout /t 3 /nobreak > nul
-
-REM Launch Scalping Bot in new window
-start "Sentirax - Scalping Bot" cmd /k "chcp 65001 > nul && cd /d "%~dp0" && call venv\Scripts\activate.bat && python scripts\scalping_bot.py && pause"
-
-echo.
-echo Both bots launched in separate windows!
-echo You can close this window.
+start "Sentirax - Swing" cmd /k "%VENV%\Scripts\python.exe" scripts\auto_trading_bot.py
+start "Sentirax - Scalping" cmd /k "%VENV%\Scripts\python.exe" scripts\scalping_bot.py
+echo Both bots launched. You can close this window.
 echo.
 pause

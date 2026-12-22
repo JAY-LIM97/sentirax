@@ -13,7 +13,6 @@ Sentirax는 머신러닝 기반 주식 자동매매 시스템입니다.
 | Swing | TOP 40 대형주, 500일 LogisticRegression | 40종목 유니버스, RSI + 이동평균 |
 | Scalping | 당일 급등주 TOP 20, 1분봉 앙상블 (GBM + SGD Online) | 당일 급등주 TOP 20, 1분봉 앙상블 |
 | 거래 시간 | KST 23:30~06:30 (미국 장) | KST 09:00~15:30 (한국 장) |
-| 워크플로우 | 3개 (swing, scalping, retrain) | 3개 (kr-swing, kr-scalping, kr-retrain) |
 
 ---
 
@@ -22,7 +21,13 @@ Sentirax는 머신러닝 기반 주식 자동매매 시스템입니다.
 ```
 sentirax/
 ├── core/
-│   ├── kis_trading_api.py              # KIS API (해외 + 국내 주문/잔고/보유수량)
+│   ├── broker.py                       # 모의/실전 선택 (기본 모의)
+│   ├── paper_broker.py                 # 로컬 모의 계좌
+│   ├── toss_trading_api.py             # 토스증권 Open API (해외 + 국내)
+│   ├── order_execution.py              # 주문 → 체결 확인 → 미체결 취소
+│   ├── scalping_base.py                # 스캘핑 봇 공통부 (포지션, 청산, 체크포인트)
+│   ├── swing_orders.py                 # 스윙 봇 공통 주문 처리
+│   ├── market_hours.py                 # 장 시간, 휴장일 (매년 말 갱신 필요)
 │   ├── scalping_signals.py             # 스캘핑 Feature Engineering + 3전략 룰 엔진
 │   ├── online_learner.py               # SGDClassifier 온라인 학습 (partial_fit)
 │   ├── feature_engineer.py             # Swing ML Feature Engineering
@@ -40,11 +45,11 @@ sentirax/
 │   └── train_domestic_scalping_model.py # 국내 Scalping 모델 학습
 │
 ├── cloud/
-│   ├── run_cloud.py             # GitHub Actions 헤드리스 실행기
+│   ├── run_cloud.py             # 헤드리스 실행기
 │   └── requirements-cloud.txt
 │
 ├── config/
-│   └── strategy.json            # 실시간 전략 설정 (GitHub 웹에서 수정 가능)
+│   └── strategy.json            # 전략 설정 (매 사이클 다시 읽음)
 │
 ├── models/                      # 학습된 ML 모델 (.pkl)
 │   ├── *_scalping.pkl           # 종목별 GBM 모델
@@ -52,9 +57,11 @@ sentirax/
 │   ├── scalping_online.pkl      # 유니버설 SGD 온라인 모델 (해외)
 │   └── kr_scalping_online.pkl   # 유니버설 SGD 온라인 모델 (국내)
 │
-├── results/                     # 거래 결과 + 리포트 + 체크포인트
+├── state/                       # 토큰, 모의 계좌, 체크포인트 (git 제외)
+├── tests/                       # pytest
+├── results/                     # 거래 결과 + 리포트
 │
-└── .github/workflows/           # GitHub Actions 자동화 (6개)
+└── .github/workflows/           # 비활성. 다시 켜지 말 것 (아래 참고)
     ├── swing-trading.yml        # 해외 스윙 (KST 23:33)
     ├── scalping-bot.yml         # 해외 스캘핑 Phase1+2 (KST 23:35~)
     ├── daily-retrain.yml        # 해외 일일 재학습 (KST 22:07)
@@ -147,7 +154,11 @@ sentirax/
 
 ---
 
-## Daily Execution Flow (GitHub Actions)
+## Daily Execution Flow (예전 GitHub Actions 일정)
+
+> 워크플로 6개는 비활성 상태입니다. **다시 켜지 마세요.** 실행할 때마다 IP가 바뀌어 토스증권의
+> 허용 IP 검사에서 막히고, 워크플로에는 예전 증권사 설정이 남아 있습니다. 아래 일정은 작업
+> 스케줄러 등으로 직접 실행할 때 참고용입니다.
 
 ```
 [해외]
@@ -184,7 +195,7 @@ KST 09:35  [kr-scalping-bot.yml]
 
 ## Live Strategy Control
 
-`config/strategy.json`을 GitHub 웹에서 수정하면 다음 사이클부터 즉시 반영됩니다.
+봇을 실행하는 PC의 `config/strategy.json`을 수정하면 다음 사이클부터 반영됩니다.
 
 ```json
 {
@@ -196,15 +207,14 @@ KST 09:35  [kr-scalping-bot.yml]
     "swing_pct": 0.25,  "scalping_pct": 0.60,
     "scalping_step_pct": 0.10,
     "scalping_step2_min_profit_pct": 1.0,
-    "scalping_max_volume_targets": 5,
-    "account_balance_usd": 200000,  "account_balance_krw": 30000000
+    "scalping_max_volume_targets": 5
   },
   "risk": { "max_daily_loss_pct": -10.0, "stop_all_trading": false }
 }
 ```
 
 **주요 제어:**
-- `stop_all_trading: true` → 긴급 정지 (모든 신규 진입 중단)
+- `stop_all_trading: true` → 긴급 정지 (연속 실행 중인 스캘핑은 전체 청산 후 종료)
 - `disabled_tickers` → 특정 종목 제외
 - `forced_buy_tickers` → 강제 매수
 - `tp_override / sl_override` → TP/SL 수동 오버라이드
@@ -214,37 +224,30 @@ KST 09:35  [kr-scalping-bot.yml]
 
 ## Setup
 
-### 1. 의존성 설치
-```bash
+### 1. 설치 (Windows PowerShell)
+```powershell
 git clone https://github.com/JAY-LIM97/sentirax.git
 cd sentirax
-pip install -r requirements.txt
+python -m venv .venv
+.venv\Scripts\python -m pip install -r cloud/requirements-cloud.txt pytest
+.venv\Scripts\python -m pytest -q
 ```
 
-### 2. GitHub Actions Secrets 설정
+### 2. 모의 / 실전
 
-**Secrets** (Settings → Secrets and variables → Actions → Secrets):
+아무 설정이 없으면 로컬 모의 계좌를 씁니다. `PAPER_TRADING=false`일 때만 토스증권 실계좌로
+주문합니다. 설정 항목은 `cloud/.env.example`, 실전 전 확인 사항은
+[TRADING_GUIDE.md](TRADING_GUIDE.md)에 있습니다.
 
-| Name | Value |
-|------|-------|
-| `HT_API_KEY` | 실전투자 앱키 |
-| `HT_API_SECRET_KEY` | 실전투자 시크릿키 |
-| `HT_API_FK_KEY` | 모의투자 앱키 |
-| `HT_API_FK_SECRET_KEY` | 모의투자 시크릿키 |
-| `PAPER_ACCOUNT_NO` | 모의투자 계좌번호 |
-| `REAL_ACCOUNT_NO` | 실전투자 계좌번호 |
-| `SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL |
+- 키는 저장소 밖 파일(`TOSS_KEY_FILE`, 기본 `D:\Keys\sentirax.env.txt`)에서 읽습니다.
+- **모의 체결은 실제보다 낙관적입니다.** 요청 가격에 즉시 전량 체결된다고 가정합니다.
+- **현재 모델에는 검증된 우위가 없습니다.** 다음 단계는 실전 투입이 아니라 신호 재검증입니다.
 
-**Variables** (Settings → Secrets and variables → Actions → Variables):
-
-| Name | Value |
-|------|-------|
-| `PAPER_TRADING` | `true` (모의) / `false` (실전) |
-
-> `PAPER_TRADING`을 `false`로 변경하면 코드 수정 없이 즉시 실전 계좌로 전환됩니다.
-
-### 3. 로컬 실행
+### 3. 실행
 ```bash
+# 토스 연결 확인 (조회만)
+python scripts/check_toss_connection.py
+
 # 해외
 python cloud/run_cloud.py --swing
 python cloud/run_cloud.py --scalping-opening   # 오프닝 스캔 + 학습 + 스캘핑
@@ -266,8 +269,7 @@ python cloud/run_cloud.py --kr-retrain
 - **Online Learning**: `partial_fit` 기반 실거래 피드백 학습, Variance-Inverted Dynamic Blending
 - **Signal Engine**: 3전략 룰 앙상블 (S1 박스돌파, S2 EMA+RSI, **S3 Liquidity Sweep**)
 - **Data**: yfinance (주가 + 거시경제)
-- **Trading API**: 한국투자증권 Open API (해외 + 국내)
-- **Cloud**: GitHub Actions (무료, 자동 스케줄, Phase1→2 체크포인트 아티팩트)
+- **Trading API**: 토스증권 Open API (해외 + 국내), 로컬 모의 계좌
 - **Alerts**: Slack Incoming Webhook (진입/청산/일일요약/재학습완료)
 - **Language**: Python 3.11+
 
