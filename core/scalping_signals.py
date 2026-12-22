@@ -63,7 +63,8 @@ def create_scalping_features(df: pd.DataFrame) -> pd.DataFrame:
     delta = df['Close'].diff()
     gain  = delta.where(delta > 0, 0).rolling(14).mean()
     loss  = (-delta.where(delta < 0, 0)).rolling(14).mean()
-    feat['rsi_14m'] = 100 - (100 / (1 + gain / (loss + 1e-9)))
+    move  = gain + loss
+    feat['rsi_14m'] = (100 * gain / move).where(move > 1e-9, 50.0).where(move.notna())
 
     feat['volume_ratio_5m']  = df['Volume'] / (df['Volume'].rolling(5).mean()  + 1e-9)
     feat['volume_ratio_20m'] = df['Volume'] / (df['Volume'].rolling(20).mean() + 1e-9)
@@ -88,8 +89,10 @@ def create_scalping_features(df: pd.DataFrame) -> pd.DataFrame:
     feat['volatility_20m'] = df['Close'].pct_change().rolling(20).std() * 100
 
     typical_price = (df['High'] + df['Low'] + df['Close']) / 3
-    cum_vol  = df['Volume'].cumsum()
-    cum_vwap = (typical_price * df['Volume']).cumsum()
+    # 매일 새로 시작한다. 안 그러면 받은 자료 기간에 따라 값이 달라진다.
+    day = df.index.date
+    cum_vol  = df['Volume'].groupby(day).cumsum()
+    cum_vwap = (typical_price * df['Volume']).groupby(day).cumsum()
     feat['vwap_deviation'] = (df['Close'] / (cum_vwap / (cum_vol + 1e-9)) - 1) * 100
 
     # ── ATR (전략 공통 — 동적 TP/SL) ─────────────────────────────────────────
@@ -132,7 +135,7 @@ def create_scalping_features(df: pd.DataFrame) -> pd.DataFrame:
     feat['s2_signal'] = (
         feat['price_above_ema200'] &
         feat['rsi_above_50'] &
-        feat['bullish_engulfing']
+        feat['strong_bullish_engulfing']    # 장악형은 앞 봉이 음봉이어야 성립한다
     ).astype(int)
 
     # ── 전략 3 (구): 유동성 채널 — 하위호환 피처 유지 ───────────────────────
@@ -176,7 +179,7 @@ def create_scalping_features(df: pd.DataFrame) -> pd.DataFrame:
     hl_range    = df['High'] - df['Low'] + 1e-9
     delta_proxy = (
         (df['Close'] - df['Low']) - (df['High'] - df['Close'])
-    ) / hl_range * df['Volume']
+    ) / hl_range * df['Volume'] / (df['Volume'].rolling(20).mean() + 1e-9)   # 평균 거래량 대비
     feat['delta_proxy'] = delta_proxy
     feat['cvd_10m']     = delta_proxy.rolling(10).sum()  # 10봉 누적 CVD
 
@@ -215,6 +218,48 @@ def create_scalping_features(df: pd.DataFrame) -> pd.DataFrame:
     ).astype(int)
 
     return feat
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 거래 결과 (학습 라벨·백테스트 공용)
+# ──────────────────────────────────────────────────────────────────────────────
+
+MAX_HOLD_BARS = 30
+
+
+def trade_outcomes(df: pd.DataFrame, take_profit: float, stop_loss: float,
+                   max_hold: int = MAX_HOLD_BARS) -> pd.DataFrame:
+    """
+    각 봉에서 신호가 났다고 할 때의 수익률(%)과 보유 봉 수 (비용 제외)
+
+    - 다음 봉 시가에 산다. 신호 봉의 종가로는 살 수 없다.
+    - 한 봉에서 익절·손절에 모두 닿으면 순서를 알 수 없으므로 손절로 본다.
+    - 당일 안에 끝낸다. 아직 결과를 알 수 없는 봉은 NaN.
+    """
+    open_, high, low, close = (df[c].to_numpy(dtype=float) for c in ('Open', 'High', 'Low', 'Close'))
+    day = np.array(df.index.date)
+    n = len(df)
+    ret, held = np.full(n, np.nan), np.full(n, np.nan)
+    for i in range(n - 1):
+        if day[i + 1] != day[i]:
+            continue
+        entry = open_[i + 1]
+        tp, sl = entry * (1 + take_profit / 100), entry * (1 - stop_loss / 100)
+        for j in range(i + 1, i + 1 + max_hold):
+            if j >= n:
+                break                       # 자료가 여기서 끝나 결과를 모른다
+            if day[j] != day[i]:
+                ret[i], held[i] = (close[j - 1] / entry - 1) * 100, j - 1 - i
+                break
+            if low[j] <= sl:
+                ret[i], held[i] = -stop_loss, j - i
+                break
+            if high[j] >= tp:
+                ret[i], held[i] = take_profit, j - i
+                break
+        else:
+            ret[i], held[i] = (close[j] / entry - 1) * 100, j - i
+    return pd.DataFrame({'ret': ret, 'bars': held}, index=df.index)
 
 
 # ──────────────────────────────────────────────────────────────────────────────

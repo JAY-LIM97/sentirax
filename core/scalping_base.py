@@ -17,20 +17,26 @@ from datetime import datetime, timedelta
 
 import numpy as np
 
+import yfinance as yf
+
+from core.bars import age_minutes, completed_minutes
 from core.broker import create_broker
 from core.market_hours import is_holiday, is_open, market_today, past_force_close
 from core.order_execution import execute_order, pending_order, settle_pending
+from core.scalping_signals import compute_rule_signals, create_scalping_features
 from core.sizing import account_balance, affordable_quantity
 from core.slack_notifier import (
     notify_daily_summary, notify_trade_close, notify_trade_open, send_slack_message,
 )
 from core.state import PROJECT_ROOT, file_lock, read_json, state_path, write_json
-from core.strategy import load_strategy_config
+from core.strategy import entries_allowed, load_strategy_config, model_age_days
 
 RESULTS_DIR = os.path.join(PROJECT_ROOT, 'results')
 MODELS_DIR = os.path.join(PROJECT_ROOT, 'models')
 MAX_HOLD_MINUTES = 30
 FORCE_CLOSE_ATTEMPTS = 3
+MAX_DATA_AGE_MINUTES = 3      # 이보다 늦은 시세로는 새로 사지 않는다
+MAX_MODEL_AGE_DAYS = 7        # 최근 5일로 학습하는 모델이라 금방 낡는다
 
 
 def _to_json(record: dict) -> dict:
@@ -74,9 +80,6 @@ class ScalpingBotBase:
 
     # 하위 클래스가 구현
     def latest_price(self, ticker: str):
-        raise NotImplementedError
-
-    def predict_entry(self, ticker: str, model_data: dict):
         raise NotImplementedError
 
     def select_targets(self, models: dict, max_n: int) -> dict:
@@ -353,6 +356,75 @@ class ScalpingBotBase:
             print(f"    ❌ {ticker} {self.positions[ticker]['quantity']}주 미매도 — 다음 사이클에 재시도")
         self._stop_if_interrupted()
 
+    # ── 진입 신호 ───────────────────────────────────────────────────────
+
+    def intraday(self, yf_ticker: str):
+        """최근 5일 1분봉. 학습과 같은 길이라야 이동평균 피처가 같은 값이 된다."""
+        for attempt in range(3):
+            try:
+                return yf.Ticker(yf_ticker).history(period='5d', interval='1m')
+            except Exception as e:
+                print(f"  {yf_ticker} 데이터 오류: {e}")
+                if attempt < 2:
+                    time.sleep(2)
+        return None
+
+    def predict_entry(self, ticker: str, model_data: dict):
+        """매수 확률과 룰 신호. 자료나 모델을 믿을 수 없으면 None."""
+        age = model_age_days(model_data)
+        if age > MAX_MODEL_AGE_DAYS:
+            print(f"  {ticker}: 모델이 {age:.0f}일 전 것이라 쓰지 않음 (재학습 필요)")
+            return None
+        yf_ticker = model_data.get('yf_ticker') or (f'{ticker}.KS' if self.DOMESTIC else ticker)
+        df = self.intraday(yf_ticker)
+        if df is None or df.empty:
+            return None
+        df = completed_minutes(df)
+        late = age_minutes(df) if len(df) else float('inf')
+        if late > MAX_DATA_AGE_MINUTES:
+            print(f"  {ticker}: 시세가 {late:.0f}분 늦어 진입하지 않음")
+            return None
+
+        price = float(df['Close'].iloc[-1])
+        if not price > 0:
+            return None
+
+        latest = create_scalping_features(df).iloc[[-1]]
+        gbm_prob = self._gbm_probability(latest, model_data)
+        if gbm_prob is None:
+            return None
+
+        prob, ol_prob, raw, w_ol = gbm_prob, None, None, 0.0
+        learner = self.online_learner
+        if learner.is_ready():
+            row = latest.reindex(columns=learner.feature_names)
+            if row.notna().all(axis=None):
+                raw = row.values
+                _, ol_prob = learner.predict(raw)
+                w_ol, w_gbm = learner.get_dynamic_weights()
+                prob = ol_prob * w_ol + gbm_prob * w_gbm
+
+        rule = compute_rule_signals(df)
+        score = rule['signal_score']
+        use_rule = score >= 2
+        return {
+            'ticker': ticker, 'yf_ticker': yf_ticker, 'name': model_data.get('name', ticker),
+            'signal': int(prob >= 0.5), 'buy_prob': prob,
+            'ol_prob': ol_prob, 'gbm_prob': gbm_prob, 'w_ol': w_ol, 'entry_features_raw': raw,
+            'price': price,
+            'tp': rule['dynamic_tp'] if use_rule else model_data['params']['take_profit'],
+            'sl': rule['dynamic_sl'] if use_rule else model_data['params']['stop_loss'],
+            's1': rule['s1'], 's2': rule['s2'], 's3': rule['s3'],
+            'signal_score': score, 'breakdown_risk': rule['breakdown_risk'],
+        }
+
+    @staticmethod
+    def _gbm_probability(latest, model_data: dict):
+        row = latest.reindex(columns=model_data['feature_names'])
+        if not row.notna().all(axis=None):
+            return None    # 앞 봉의 값으로 대신하지 않는다
+        return float(model_data['model'].predict_proba(model_data['scaler'].transform(row))[0][1])
+
     # ── 포지션 점검 ─────────────────────────────────────────────────────
 
     def check_positions(self, execute: bool):
@@ -385,7 +457,8 @@ class ScalpingBotBase:
                 if reason:
                     print(f"  {reason} {ticker}: {pnl_pct:+.2f}% ({hold_min:.0f}분)")
                     self.close_position(ticker, price, reason, execute)
-                elif pos.get('step') == 1 and pnl_pct >= step2_min_profit:
+                elif (pos.get('step') == 1 and pnl_pct >= step2_min_profit
+                      and entries_allowed(self.paper_trading, config.get(self.CONFIG_KEY, {}))):
                     print(f"  STEP-2 {ticker}: {pnl_pct:+.2f}%")
                     self.add_to_position(ticker, price, self.step_quantity(price, config), execute)
                 else:
@@ -493,6 +566,9 @@ class ScalpingBotBase:
             self.enter_position(ticker, signal, self.step_quantity(signal['price'], config),
                                 execute, ['FORCED'], step=2)
             return
+        if not entries_allowed(self.paper_trading, cfg):
+            print(f"  {ticker}: 검증되지 않은 신호라 실전 매수를 막음 (live_entry_approved)")
+            return
 
         # 진입 조건 (ML + 룰 앙상블)
         min_prob = cfg.get('min_probability', 0.55)
@@ -512,6 +588,12 @@ class ScalpingBotBase:
               f"prob={prob * 100:.1f}% TP=+{signal['tp']}% SL=-{signal['sl']}%")
         self.enter_position(ticker, signal, self.step_quantity(signal['price'], config),
                             execute, tags)
+
+    def run_single_cycle(self, models: dict):
+        with self.exclusive():
+            self.run_scalping_cycle(models, execute=True)
+            self._save_checkpoint()
+            self._warn_open_positions()
 
     def run_continuous(self, models: dict, duration_minutes: int = 120,
                        interval_seconds: int = 60, execute: bool = False):

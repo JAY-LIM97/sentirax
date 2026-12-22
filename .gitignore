@@ -115,3 +115,8 @@ __marimo__/
 # 토큰, 모의 계좌, 체크포인트
 state/
 logs/
+
+# 실행 산출물
+models/backup/
+results/daily_reports/
+results/performance/

@@ -98,7 +98,7 @@ def run_kr_scalping(continuous: bool = False):
             bot.run_continuous(models, duration_minutes=duration,
                                interval_seconds=60, execute=True)
         else:
-            bot.run_scalping_cycle(models, execute=True)
+            bot.run_single_cycle(models)
 
         logger.info("KR Scalping completed")
         return True
@@ -247,16 +247,26 @@ def write_github_summary(results: dict, mode: str):
 
 
 def _ensure_swing_models_exist(tickers: list):
-    """모델이 없는 스윙 종목 자동 학습 (신규 종목 즉시 대응)"""
+    """모델이 없거나 오래된 스윙 종목 자동 학습"""
+    import pickle
+    from core.strategy import model_age_days
+    from scripts.auto_trading_bot import MAX_MODEL_AGE_DAYS
+
+    def usable(path):
+        if not os.path.exists(path):
+            return False
+        with open(path, 'rb') as f:
+            return model_age_days(pickle.load(f)) <= MAX_MODEL_AGE_DAYS
+
     models_dir = os.path.join(PROJECT_ROOT, 'models')
     missing = [
         t for t in tickers
-        if not os.path.exists(os.path.join(models_dir, f'{t.lower()}_top20_500d.pkl'))
+        if not usable(os.path.join(models_dir, f'{t.lower()}_top20_500d.pkl'))
     ]
     if not missing:
         logger.info(f"All {len(tickers)} swing models present")
         return
-    logger.info(f"Missing swing models for {len(missing)} tickers: {missing}")
+    logger.info(f"Missing or expired swing models for {len(missing)} tickers: {missing}")
     logger.info("Auto-training missing models...")
     try:
         from core.model_manager import SwingModelRetrainer

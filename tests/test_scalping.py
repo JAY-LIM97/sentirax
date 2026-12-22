@@ -481,3 +481,73 @@ def test_checkpoint_is_reloaded_after_taking_the_lock(bot, broker):
     bot.force_close_all('X', execute=True)
     with stale.exclusive():
         assert stale.positions == {}
+
+
+# ── 신호 자료의 신선도와 실전 승인 ─────────────────────────────────────
+
+class Model:
+    classes_ = [0, 1]
+
+    def predict_proba(self, X):
+        return np.array([[0.1, 0.9]])
+
+
+class Scaler:
+    def transform(self, X):
+        return X
+
+
+def model_data(days_old=1):
+    when = datetime.now() - timedelta(days=days_old)
+    return {'model': Model(), 'scaler': Scaler(), 'feature_names': ['rsi_14m'],
+            'params': {'take_profit': 1.5, 'stop_loss': 1.0}, 'train_date': f'{when:%Y-%m-%d %H:%M:%S}'}
+
+
+def recent_bars(minutes_late=0, days=2):
+    import pandas as pd
+    from tests.test_signals import minutes
+    df = minutes(days)
+    end = pd.Timestamp.now(tz='America/New_York').floor('min') - pd.Timedelta(minutes=1 + minutes_late)
+    df.index = pd.date_range(end=end, periods=len(df), freq='1min')
+    return df
+
+
+@pytest.fixture
+def signal_bot(bot):
+    bot.online_learner = type('L', (Learner,), {'is_ready': lambda self: False})()
+    return bot
+
+
+def test_entry_uses_fresh_data(signal_bot):
+    signal_bot.intraday = lambda ticker: recent_bars()
+    assert signal_bot.predict_entry('AAPL', model_data())['buy_prob'] == pytest.approx(0.9)
+
+
+def test_delayed_quotes_give_no_entry(signal_bot):
+    """국내 yfinance 1분봉은 약 20분 늦다. 20분 전 가격으로 스캘핑하지 않는다."""
+    signal_bot.intraday = lambda ticker: recent_bars(minutes_late=20)
+    assert signal_bot.predict_entry('AAPL', model_data()) is None
+
+
+def test_expired_model_gives_no_entry(signal_bot):
+    signal_bot.intraday = lambda ticker: recent_bars()
+    assert signal_bot.predict_entry('AAPL', model_data(days_old=30)) is None
+
+
+def test_incomplete_latest_features_give_no_entry(signal_bot):
+    df = recent_bars()
+    df.iloc[-1, df.columns.get_loc('Close')] = np.nan
+    signal_bot.intraday = lambda ticker: df
+    assert signal_bot.predict_entry('AAPL', model_data()) is None
+
+
+def test_live_entries_need_approval_but_exits_do_not(bot, broker, config):
+    enter(bot)
+    bot.paper_trading = False
+    bot.predict_entry = lambda t, m: signal(t)
+    bot.prices['AAPL'] = 90.0
+    bot.run_scalping_cycle({'MSFT': {'params': {}}}, execute=True)
+    assert [o[:2] for o in broker.placed] == [('BUY', 'AAPL'), ('SELL', 'AAPL')]
+    config[bot.CONFIG_KEY]['live_entry_approved'] = True
+    bot.run_scalping_cycle({'MSFT': {'params': {}}}, execute=True)
+    assert broker.placed[-1][:2] == ('BUY', 'MSFT')

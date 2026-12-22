@@ -9,19 +9,14 @@ Sentirax Scalping Bot - 미국 급등주 스캘핑
 import os
 import pickle
 import sys
-import time
-from datetime import datetime
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import numpy as np
-import pandas as pd
 import yfinance as yf
 
 from core.broker import confirm_orders, is_paper_trading
 from core.online_learner import OnlineLearner
 from core.scalping_base import ScalpingBotBase
-from core.scalping_signals import compute_rule_signals, create_scalping_features
 
 
 class ScalpingBot(ScalpingBotBase):
@@ -66,22 +61,6 @@ class ScalpingBot(ScalpingBotBase):
 
         return models
 
-    def get_latest_1min_data(self, ticker: str, max_retries: int = 3) -> pd.DataFrame:
-        """최신 1분봉 데이터 수집 (재시도 포함)"""
-        for attempt in range(max_retries):
-            try:
-                stock = yf.Ticker(ticker)
-                df = stock.history(period='1d', interval='1m')
-                if df.empty:
-                    df = stock.history(period='2d', interval='1m')
-                return df
-            except Exception as e:
-                if attempt < max_retries - 1:
-                    time.sleep(2)
-                else:
-                    print(f"  Data error {ticker} (after {max_retries} retries): {e}")
-                    return None
-
     def select_targets(self, models: dict, max_n: int) -> dict:
         """
         실시간 거래량 + 가격 모멘텀 기준 상위 N개 종목 선정 (다이나믹 스캐너)
@@ -121,114 +100,10 @@ class ScalpingBot(ScalpingBotBase):
 
         return {t: models[t] for t in top if t in models}
 
-    def predict_entry(self, ticker: str, model_data: dict) -> dict:
-        """
-        매수 진입 신호 예측 (OnlineLearner + GBM + Rule 앙상블)
-
-        우선순위:
-          1. OnlineLearner (update_count >= 10): 실거래 학습 누적 모델
-          2. Per-ticker GBM: 종목별 과거 학습 모델
-          두 모델 모두 있으면 update_count에 비례해 가중 평균
-
-        진입 조건 (OR):
-          A) ML 신호(1) AND ML확률 >= min_prob  [기본]
-          B) ML확률 >= min_prob-0.10 AND 룰점수 >= 2 AND 거짓돌파 아님  [룰 보조]
-          C) 룰점수 == 3 AND ML확률 >= 0.40  [3전략 모두 일치]
-        """
-        df = self.get_latest_1min_data(ticker)
-        if df is None or len(df) < 60:
-            return None
-
-        features = create_scalping_features(df)
-        current_price = float(df['Close'].iloc[-1])
-
-        # ── OnlineLearner (Universal SGD) ─────────────────────────────────────
-        ol_prob: float | None = None
-        ol_signal: int | None = None
-        entry_features_raw: np.ndarray | None = None
-
-        ol = self.online_learner
-        if ol.is_ready():
-            ol_cols = [f for f in ol.feature_names if f in features.columns]
-            X_ol = features[ol_cols].dropna()
-            if len(X_ol) > 0:
-                X_raw = X_ol.iloc[-1:].values  # unscaled, 저장용
-                ol_signal, ol_prob = ol.predict(X_raw)
-                entry_features_raw = X_raw
-
-        # ── Per-ticker GBM ────────────────────────────────────────────────────
-        gbm_prob: float | None = None
-        gbm_signal: int | None = None
-        tp = 3.0
-        sl = 2.0
-
-        if model_data:
-            params = model_data['params']
-            tp = params['take_profit']
-            sl = params['stop_loss']
-            available = [f for f in model_data['feature_names'] if f in features.columns]
-            X_gbm = features[available]
-            X_clean = X_gbm[X_gbm.notna().all(axis=1)]
-            if len(X_clean) > 0:
-                X_scaled = model_data['scaler'].transform(X_clean.iloc[-1:])
-                gbm_pred = model_data['model'].predict(X_scaled)[0]
-                gbm_proba = model_data['model'].predict_proba(X_scaled)[0]
-                gbm_signal = int(gbm_pred)
-                gbm_prob = float(gbm_proba[1]) if len(gbm_proba) > 1 else 0.0
-
-        # ── 신호 결합 (Variance-Inverted Dynamic Blending) ───────────────────
-        w_ol, w_gbm = ol.get_dynamic_weights() if ol.is_ready() else (0.0, 1.0)
-
-        if ol_prob is not None and gbm_prob is not None:
-            buy_prob = ol_prob * w_ol + gbm_prob * w_gbm
-            signal = ol_signal if w_ol >= 0.5 else gbm_signal
-        elif ol_prob is not None:
-            buy_prob = ol_prob
-            signal = ol_signal
-        elif gbm_prob is not None:
-            buy_prob = gbm_prob
-            signal = gbm_signal
-        else:
-            return None  # 예측 불가
-
-        # ── Rule-based 신호 (3전략) ───────────────────────────────────────────
-        rule = compute_rule_signals(df)
-        score = rule['signal_score']
-
-        if score >= 2:
-            tp = rule['dynamic_tp']
-            sl = rule['dynamic_sl']
-
-        buy_prob_adj = min(buy_prob * (1 + 0.10 * score), 0.99)
-
-        return {
-            'ticker':             ticker,
-            'signal':             int(signal),
-            'buy_prob':           buy_prob,
-            'buy_prob_adj':       buy_prob_adj,
-            'ol_prob':            ol_prob,     # 블렌딩 성과 추적용
-            'gbm_prob':           gbm_prob,    # 블렌딩 성과 추적용
-            'w_ol':               w_ol,        # 현재 사이클 가중치 (로깅용)
-            'price':              current_price,
-            'tp':                 tp,
-            'sl':                 sl,
-            's1':                 rule['s1'],
-            's2':                 rule['s2'],
-            's3':                 rule['s3'],
-            's3_src':             rule.get('s3_src'),
-            'signal_score':       score,
-            'breakdown_risk':     rule['breakdown_risk'],
-            'entry_features_raw': entry_features_raw,
-            'time':               datetime.now()
-        }
-
     def run_once(self, models: dict, execute: bool = False):
         """1회 실행. 주문을 켜면 포지션 점검과 진입을 포함한 1사이클을 돈다."""
         if execute:
-            with self.exclusive():
-                self.run_scalping_cycle(models, execute=True)
-                self._save_checkpoint()
-                self._warn_open_positions()
+            self.run_single_cycle(models)
             return
 
         buy_signals = []

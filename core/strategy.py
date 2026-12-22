@@ -2,6 +2,7 @@
 
 import json
 import os
+from datetime import datetime
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(PROJECT_ROOT, 'config', 'strategy.json')
@@ -20,3 +21,13 @@ def load_strategy_config() -> dict:
             raise
         print(f"  ⚠️  strategy.json 읽기 실패, 이전 설정 사용: {e}")
     return _last_good
+
+
+def model_age_days(model_data: dict) -> float:
+    trained = datetime.strptime(model_data['train_date'], '%Y-%m-%d %H:%M:%S')
+    return (datetime.now() - trained).total_seconds() / 86400
+
+
+def entries_allowed(paper_trading: bool, section: dict) -> bool:
+    """실전에서는 신호를 검증하고 live_entry_approved를 켠 전략만 새로 산다. 청산은 막지 않는다."""
+    return paper_trading or section.get('live_entry_approved') is True

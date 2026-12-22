@@ -175,6 +175,13 @@ class FeatureEngineer:
         # 💡 의미: 시계열 데이터의 시간 의존성 포착
         # 🎯 왜 필요: "어제 올랐으면 오늘도 오를까?" 패턴 학습
         # 📚 시차 특징: 과거 값을 현재 특징으로 사용
+        # 가격 수준과 무관한 비율. 절대값(ma_5 등)은 주가가 학습 범위를 벗어나면 확률이 튄다.
+        for period in (5, 20, 50):
+            df[f'price_to_ma{period}'] = (df['Close'] / df[f'ma_{period}'] - 1) * 100
+        df['ma_gap_5_20'] = (df['ma_5'] / df['ma_20'] - 1) * 100
+        df['ma_gap_20_50'] = (df['ma_20'] / df['ma_50'] - 1) * 100
+        df['volume_trend'] = df['volume_ma_5'] / df['volume_ma_20']
+
         df['return_1d_lag1'] = df['return_1d'].shift(1)
 
         # 15. return_1d_lag2: 그제의 1일 수익률
@@ -277,29 +284,11 @@ class FeatureEngineer:
 
         # 특징 컬럼 선택 (학습에 사용할 것만)
         feature_columns = [
-            # 가격 기반
-            'return_1d', 'return_5d', 'return_20d',
-            'ma_5', 'ma_20', 'ma_50',
-            'ma_cross_5_20', 'ma_cross_20_50',
-
-            # 거래량 기반
-            'volume_ma_5', 'volume_ma_20', 'volume_change',
-            'volume_ratio',
-
-            # 변동성
-            'volatility_5d', 'volatility_20d',
-
-            # 모멘텀
-            'rsi',
-
-            # 거시경제
-            'vix', 'vix_change', 'vix_lag1',
-            'treasury_10y', 'treasury_10y_change',
-            'oil', 'oil_change',
+            'return_1d', 'return_5d', 'return_20d', 'return_1d_lag1', 'return_1d_lag2',
+            'price_to_ma5', 'price_to_ma20', 'price_to_ma50', 'ma_gap_5_20', 'ma_gap_20_50',
+            'volume_ratio', 'volume_trend', 'volatility_5d', 'volatility_20d', 'rsi',
+            'vix', 'vix_change', 'treasury_10y_change', 'oil_change',
             'nasdaq_change', 'sp500_change',
-
-            # 시차
-            'return_1d_lag1', 'return_1d_lag2'
         ]
 
         # 실제로 존재하는 컬럼만 선택

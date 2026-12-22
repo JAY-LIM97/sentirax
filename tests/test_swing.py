@@ -193,3 +193,20 @@ def test_two_swing_runs_cannot_overlap(broker):
     broker.get_holdings = nested
     orders(broker)
     assert seen == [[]]
+
+
+@pytest.mark.parametrize('approved', [False, True])
+def test_live_buys_need_approval_but_sells_do_not(broker, environment, approved):
+    broker.paper_trading = False
+    broker.holdings = {'A': 9}
+    environment['swing']['live_entry_approved'] = approved
+    bot = auto_trading_bot.AutoTradingBot(broker)
+    predictions(bot, {'A': (0, 0.2), 'B': (1, 0.9)})
+    bot.run_once(['A', 'B'], execute=True)
+    assert [o[:2] for o in broker.placed] == [('SELL', 'A')] + ([('BUY', 'B')] if approved else [])
+
+
+def test_expired_swing_model_gives_no_signal(broker, monkeypatch):
+    bot = auto_trading_bot.AutoTradingBot(broker)
+    monkeypatch.setattr(bot, 'load_model', lambda t: {'train_date': '2026-01-01 00:00:00'})
+    assert bot.predict_signal('A') is None

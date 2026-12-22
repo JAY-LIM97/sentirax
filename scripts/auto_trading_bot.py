@@ -12,37 +12,21 @@ import os
 import pickle
 import sys
 import traceback
-from datetime import datetime, timedelta
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import pandas as pd
 import yfinance as yf
 
 from core.broker import confirm_orders, create_broker, is_paper_trading
 from core.feature_engineer import FeatureEngineer
-from core.strategy import load_strategy_config
+from core.market_hours import market_today
+from core.strategy import entries_allowed, load_strategy_config, model_age_days
+from core.swing_data import SWING_TICKERS, load_swing_frame
 from core.swing_orders import run_swing_orders
 
-# 해외 스윙 40개 유니버스 (500일 백테스팅 대상)
-TOP20_TICKERS = [
-    # Mega Cap Tech (10)
-    'NVDA', 'AAPL', 'GOOGL', 'MSFT', 'AMZN', 'META', 'TSLA', 'AVGO', 'AMD', 'NFLX',
-    # 반도체 / 하드웨어 (5)
-    'QCOM', 'TXN', 'MU', 'AMAT', 'MRVL',
-    # 클라우드 / 사이버보안 (5)
-    'CRM', 'ORCL', 'CRWD', 'PANW', 'NET',
-    # 금융 (5)
-    'JPM', 'BAC', 'GS', 'MS', 'AXP',
-    # 헬스케어 (5)
-    'ABBV', 'LLY', 'UNH', 'JNJ', 'MRK',
-    # 소비재 / 리테일 (5)
-    'HD', 'COST', 'WMT', 'MCD', 'NKE',
-    # 에너지 / 산업재 (3)
-    'CVX', 'PG', 'UNP',
-    # 고변동성 성장주 (2)
-    'PLTR', 'SMCI',
-]
+TOP20_TICKERS = SWING_TICKERS
+MAX_MODEL_AGE_DAYS = 45
+MAX_DATA_AGE_DAYS = 5      # 연휴를 넘겨도 이보다 오래된 일봉은 쓰지 않는다
 
 
 class AutoTradingBot:
@@ -78,170 +62,38 @@ class AutoTradingBot:
 
         return model_data
 
-    def collect_latest_data(self, ticker: str, days: int = 90) -> pd.DataFrame:
-        """
-        최신 시장 데이터 수집
-
-        Args:
-            ticker: 종목 티커
-            days: 수집 기간 (일)
-
-        Returns:
-            DataFrame
-        """
-        print(f"\n📊 {ticker} 최신 데이터 수집 중...")
-
-        try:
-            end_date = datetime.now()
-            start_date = end_date - timedelta(days=days + 100)
-
-            # 주가 데이터
-            stock = yf.Ticker(ticker)
-            df_stock = stock.history(start=start_date, end=end_date)
-
-            if df_stock.empty:
-                print(f"❌ {ticker} 데이터 없음")
-                return None
-
-            df = pd.DataFrame({
-                'Close': df_stock['Close'],
-                'Volume': df_stock['Volume']
-            })
-
-            # 거시경제 지표
-            vix = yf.Ticker("^VIX")
-            df_vix = vix.history(start=start_date, end=end_date)
-            df['vix'] = df_vix['Close'].reindex(df.index, method='ffill')
-
-            treasury = yf.Ticker("^TNX")
-            df_treasury = treasury.history(start=start_date, end=end_date)
-            df['treasury_10y'] = df_treasury['Close'].reindex(df.index, method='ffill')
-
-            oil = yf.Ticker("CL=F")
-            df_oil = oil.history(start=start_date, end=end_date)
-            df['oil'] = df_oil['Close'].reindex(df.index, method='ffill')
-
-            nasdaq = yf.Ticker("^IXIC")
-            df_nasdaq = nasdaq.history(start=start_date, end=end_date)
-            df['nasdaq'] = df_nasdaq['Close'].reindex(df.index, method='ffill')
-
-            sp500 = yf.Ticker("^GSPC")
-            df_sp500 = sp500.history(start=start_date, end=end_date)
-            df['sp500'] = df_sp500['Close'].reindex(df.index, method='ffill')
-
-            # 기술 지표
-            delta = df['Close'].diff()
-            gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-            loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-            rs = gain / loss
-            df['rsi'] = 100 - (100 / (1 + rs))
-
-            df['ma_5'] = df['Close'].rolling(window=5).mean()
-            df['ma_20'] = df['Close'].rolling(window=20).mean()
-            df['ma_50'] = df['Close'].rolling(window=50).mean()
-
-            df['volume_ratio'] = df['Volume'] / df['Volume'].rolling(window=20).mean()
-            df['volume_ma_5'] = df['Volume'].rolling(window=5).mean()
-            df['volume_ma_20'] = df['Volume'].rolling(window=20).mean()
-            df['volume_trend'] = (df['volume_ma_5'] / df['volume_ma_20']).fillna(1)
-
-            df['next_day_return'] = df['Close'].pct_change().shift(-1) * 100
-
-            # 변화율 초기화
-            df['vix_change'] = None
-            df['treasury_10y_change'] = None
-            df['oil_change'] = None
-            df['nasdaq_change'] = None
-            df['sp500_change'] = None
-
-            # 결측치 처리
-            df = df.dropna(subset=['ma_50'])
-
-            print(f"✅ 데이터 수집 완료: {len(df)}개 행")
-
-            return df
-
-        except Exception as e:
-            print(f"❌ 데이터 수집 오류: {e}")
-            return None
-
     def predict_signal(self, ticker: str) -> dict:
-        """
-        특정 종목의 매매 신호 예측
-
-        Args:
-            ticker: 종목 티커
-
-        Returns:
-            예측 결과 딕셔너리
-        """
-        print(f"\n{'='*70}")
-        print(f"🔮 {ticker} 매매 신호 예측")
-        print(f"{'='*70}")
-
-        # 1. 모델 로드
+        """마지막으로 완료된 일봉으로 신호를 계산한다. 믿을 수 없으면 None."""
         model_data = self.load_model(ticker)
         if not model_data:
             return None
-
-        model = model_data['model']
-        scaler = model_data['scaler']
-        feature_names = model_data['feature_names']
-
-        print(f"✅ 모델 로드 완료")
-        print(f"  - 학습 날짜: {model_data['train_date']}")
-        print(f"  - Test 정확도: {model_data['performance']['test_accuracy']*100:.2f}%")
-
-        # 2. 최신 데이터 수집
-        df = self.collect_latest_data(ticker)
-        if df is None:
+        age = model_age_days(model_data)
+        if age > MAX_MODEL_AGE_DAYS:
+            print(f"  {ticker}: 모델이 {age:.0f}일 전 것이라 쓰지 않음 (재학습 필요)")
+            return None
+        df = load_swing_frame(ticker, 190)
+        if df is None or df.empty:
+            return None
+        latest_day = df.index[-1].date()
+        if (market_today('US') - latest_day).days > MAX_DATA_AGE_DAYS:
+            print(f"  {ticker}: 마지막 일봉이 {latest_day}라 쓰지 않음")
+            return None
+        row = self.engineer.create_features(df)[model_data['feature_names']].iloc[[-1]]
+        if not row.notna().all(axis=None):
+            print(f"  {ticker}: 최신 피처가 비어 있어 건너뜀")
+            return None
+        price = self.latest_price(ticker)
+        if not price or not price > 0:
+            print(f"  {ticker}: 현재가를 받지 못해 건너뜀")
             return None
 
-        # 3. Feature Engineering
-        print(f"\n🔧 Feature Engineering...")
-        df_features = self.engineer.create_features(df)
-
-        # 최신 날짜 데이터만 사용
-        X = df_features[feature_names]
-        valid_idx = X.notna().all(axis=1)
-        X_clean = X[valid_idx]
-        df_clean = df_features[valid_idx]
-
-        if len(X_clean) == 0:
-            print(f"❌ 유효한 데이터 없음")
-            return None
-
-        # 가장 최신 데이터
-        latest_date = df_clean.index[-1]
-        X_latest = X_clean.iloc[-1:].copy()
-        current_price = df_clean['Close'].iloc[-1]
-
-        print(f"✅ Feature 생성 완료")
-        print(f"  - 최신 날짜: {latest_date}")
-        print(f"  - 현재가: ${current_price:.2f}")
-
-        # 4. 예측
-        print(f"\n🎯 예측 수행...")
-        X_scaled = scaler.transform(X_latest)
-        prediction = model.predict(X_scaled)[0]
-        probability = model.predict_proba(X_scaled)[0]
-
-        signal_text = "매수 (BUY)" if prediction == 1 else "매도 (SELL)"
-        signal_emoji = "🟢" if prediction == 1 else "🔴"
-
-        print(f"\n{signal_emoji} 신호: {signal_text}")
-        print(f"  - 매도 확률: {probability[0]*100:.1f}%")
-        print(f"  - 매수 확률: {probability[1]*100:.1f}%")
-
-        return {
-            'ticker': ticker,
-            'date': latest_date,
-            'price': current_price,
-            'signal': int(prediction),
-            'signal_text': signal_text,
-            'buy_probability': probability[1],
-            'sell_probability': probability[0]
-        }
+        sell, buy = model_data['model'].predict_proba(model_data['scaler'].transform(row))[0]
+        signal = int(buy >= 0.5)
+        print(f"  {ticker}: {'🟢 매수' if signal else '🔴 매도'} 확률 {max(buy, sell) * 100:.1f}% "
+              f"(기준일 {latest_day}, 현재가 ${price:,.2f})")
+        return {'ticker': ticker, 'date': latest_day, 'price': price, 'signal': signal,
+                'signal_text': '매수' if signal else '매도',
+                'buy_probability': float(buy), 'sell_probability': float(sell)}
 
     def latest_price(self, ticker: str):
         try:
@@ -293,9 +145,14 @@ class AutoTradingBot:
                       if r['signal'] == 0 and r['sell_probability'] >= min_prob
                       and r['ticker'] not in forced_sell]
             buys = [(t, self.latest_price(t), normal) for t in forced_buy if t not in forced_sell]
+            if not entries_allowed(self.paper_trading, cfg):
+                print("\n  검증되지 않은 신호라 실전 매수를 막음 (swing.live_entry_approved)")
+                results_to_buy = []
+            else:
+                results_to_buy = sorted(results, key=lambda r: -r['buy_probability'])
             buys += [(r['ticker'], r['price'],
                       strong if r['buy_probability'] >= strong_prob else normal)
-                     for r in sorted(results, key=lambda r: -r['buy_probability'])
+                     for r in results_to_buy
                      if r['signal'] == 1 and r['buy_probability'] >= min_prob
                      and r['ticker'] not in forced_sell + forced_buy]
             run_swing_orders(self.api, 'US',

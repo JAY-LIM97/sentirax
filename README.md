@@ -26,6 +26,9 @@ sentirax/
 │   ├── toss_trading_api.py             # 토스증권 Open API (해외 + 국내)
 │   ├── order_execution.py              # 주문 → 체결 확인 → 미체결 취소
 │   ├── scalping_base.py                # 스캘핑 봇 공통부 (포지션, 청산, 체크포인트)
+│   ├── swing_data.py                   # 스윙 학습·실행 공용 입력 자료
+│   ├── scalping_training.py            # 스캘핑 학습·평가 공통부
+│   ├── backtest.py                     # 스윙 신호 평가
 │   ├── swing_orders.py                 # 스윙 봇 공통 주문 처리
 │   ├── market_hours.py                 # 장 시간, 휴장일 (매년 말 갱신 필요)
 │   ├── scalping_signals.py             # 스캘핑 Feature Engineering + 3전략 룰 엔진
@@ -72,6 +75,24 @@ sentirax/
 
 ---
 
+## 신호 검증 결과 (2026-12-22)
+
+`python scripts/validate_signals.py`로 다시 돌릴 수 있습니다. 비용은 넣었고 슬리피지는 뺐으므로
+실제는 이보다 나쁩니다.
+
+| 전략 | 결과 | 비교 기준 |
+|---|---|---|
+| 미국 스윙 | AUC 0.498, 종목 평균 +34.0% | 단순 보유 +95.8% |
+| 국내 스윙 | 198건, 평균 +0.99% | 같은 기간 보유 기대 +0.58% (차이가 우연 범위) |
+| 미국 스캘핑 | 확률 0.55 이상 신호 평균 -0.197% | 아무 때나 진입 -0.206% |
+| 국내 스캘핑 | 확률 0.55 이상 신호 평균 -0.276% | 아무 때나 진입 -0.257% |
+
+**검증된 우위가 있는 전략은 없습니다.** 그래서 실전에서는 신호에 따른 새 매수가 막혀 있습니다
+(`strategy.json`의 `live_entry_approved: false`). 매도와 손절은 막지 않습니다. 직접 지정한
+`forced_buy_tickers`도 막지 않습니다.
+
+---
+
 ## Trading Models
 
 ### 해외 Swing Trading (일간)
@@ -79,10 +100,11 @@ sentirax/
 - **데이터**: 500일 일봉 + 거시경제 지표 (VIX, 국채, 유가, 나스닥, S&P500)
 - **모델**: LogisticRegression + StandardScaler
 - **레이블**: 다음날 +1% 이상 = 매수(1), -1% 이하 = 매도(0)
+- **재학습**: `python cloud/run_cloud.py --retrain`. 모델은 45일이 지나면 쓰지 않습니다.
 
 ### 해외 Scalping (분간)
 - **대상**: 당일 오프닝 서지 TOP 20 (100개 종목 스캔, 장 시작 30분 거래량 기준)
-- **데이터**: 5일 1분봉 캔들
+- **데이터**: 5일 1분봉 캔들 (끝나지 않은 봉은 제외). 모델은 7일이 지나면 쓰지 않으므로 재학습이 필요합니다.
 - **모델**: GBM(종목별) + SGDClassifier(유니버설, 전 종목 합산 학습)
 - **블렌딩**: Variance-Inverted Dynamic Blending — 최근 N거래 Log Loss 기반 시간가중 역분산 가중치 자동 조정
 - **온라인 학습**: 매 거래 청산 시 `partial_fit`으로 SGD 모델 실시간 업데이트
@@ -91,21 +113,22 @@ sentirax/
 
 ### 국내 Swing Trading (일간)
 - **대상**: KOSPI/KOSDAQ 40종목 유니버스 전체 스캔
-- **전략**: RSI(14) + 5MA/20MA (ML 없이 기술적 분석, 즉시 적용)
-- **매수 조건**: RSI < 35 AND 5MA > 20MA (과매도 + 상승추세)
-- **매도 조건**: RSI > 70 OR 5MA < 20MA
+- **전략**: RSI(14) + 20MA/60MA (ML 없이 기술적 분석, 즉시 적용)
+- **매수 조건**: RSI < 35 AND 20MA > 60MA (상승추세 속 과매도) AND 거래량 1.5배 이상
+- **매도 조건**: RSI > 70 OR 20MA <= 60MA → 보유 전량
 
 ### 국내 Scalping (분간)
 - **대상**: 당일 오프닝 서지 TOP 20 (40개 유니버스 스캔)
 - **모델**: GBM(종목별) + SGDClassifier(유니버설)
 - **블렌딩**: 해외와 동일한 Variance-Inversion 방식
+- ⚠️ yfinance 국내 1분봉이 약 20분 늦어 **현재는 신규 진입하지 않습니다.** 3분 넘게 늦은 시세는 쓰지 않습니다.
 
 ---
 
 ## Scalping Signal Engine (3전략 앙상블)
 
 ### S1 — 5분봉 박스 돌파
-직전 5봉 고점을 종가 돌파 + 거래량 확인 → 단기 모멘텀 추종
+직전 5봉 고점을 종가 돌파 → 단기 모멘텀 추종
 
 ### S2 — EMA200 + RSI50 + 상승장악형
 추세(EMA200 위) + 모멘텀(RSI > 50) + 캔들 패턴(Bullish Engulfing) → 중기 추세 추종
@@ -122,8 +145,8 @@ sentirax/
 | 조건 | 내용 |
 |------|------|
 | A (ML 기본) | ML 신호=1 AND 확률 ≥ min_prob |
-| B (룰 보조) | 룰 2개+ AND 확률 ≥ min_prob-10% AND 거짓돌파 없음 |
-| C (룰 강신호) | 룰 3개 일치 AND 확률 ≥ 40% |
+| B (룰 보조) | 룰 2개+ AND 확률 ≥ max(min_prob-5%, 50%) AND 거짓돌파 없음 |
+| C (룰 강신호) | 룰 3개 일치 AND 확률 ≥ 50% AND 거짓돌파 없음 |
 
 ---
 
@@ -140,7 +163,7 @@ sentirax/
               → Dynamic Blending: Variance-Inverted 가중치 (최근 20건 Log Loss 기반)
 
 [실시간 학습] _close_position() (TP/SL/TIMEOUT 청산 시)
-              → label = 1(TP), 0(SL), pnl>0(TIMEOUT)
+              → label = 1(TP), 0(그 외)
               → SGD.partial_fit(X_entry_scaled, [label])
               → recent_trades 큐 업데이트 (최근 20건 유지)
               → pkl 자동 저장
