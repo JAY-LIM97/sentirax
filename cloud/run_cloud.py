@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
-Sentirax Cloud Runner - GitHub Actions / 클라우드 헤드리스 실행
+Sentirax 헤드리스 실행기 (작업 스케줄러 / 고정 IP 서버용)
+
+기본은 모의 계좌. 환경 변수 PAPER_TRADING=false일 때만 토스증권 실계좌로 주문한다.
 
 Usage:
     python cloud/run_cloud.py --all                  # 스윙 + 스캘핑 1회
@@ -20,22 +22,17 @@ Usage:
 
 import sys
 import os
-import io
 import json
 import argparse
 import logging
-from datetime import datetime, date
+from datetime import datetime, timedelta
 
 # 프로젝트 루트
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 os.chdir(PROJECT_ROOT)
 
-# UTF-8 (Windows cp949 환경에서만 필요)
-import platform
-if platform.system() == 'Windows' and hasattr(sys.stdout, 'buffer'):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')
+from core.market_hours import is_holiday, market_now, market_today, open_time
 
 # 로깅
 log_dir = os.path.join(PROJECT_ROOT, 'logs')
@@ -53,108 +50,10 @@ logging.basicConfig(
 logger = logging.getLogger('sentirax')
 
 
-def is_us_market_holiday(check_date: date = None) -> bool:
-    """미국 증시 휴장일 체크 (NYSE/NASDAQ)"""
-    if check_date is None:
-        check_date = date.today()
-
-    # 2025-2026 NYSE 휴장일 (고정)
-    holidays = {
-        # 2025
-        date(2025, 1, 1),    # New Year's Day
-        date(2025, 1, 20),   # MLK Day
-        date(2025, 2, 17),   # Presidents' Day
-        date(2025, 4, 18),   # Good Friday
-        date(2025, 5, 26),   # Memorial Day
-        date(2025, 6, 19),   # Juneteenth
-        date(2025, 7, 4),    # Independence Day
-        date(2025, 9, 1),    # Labor Day
-        date(2025, 11, 27),  # Thanksgiving
-        date(2025, 12, 25),  # Christmas
-        # 2026
-        date(2026, 1, 1),    # New Year's Day
-        date(2026, 1, 19),   # MLK Day
-        date(2026, 2, 16),   # Presidents' Day
-        date(2026, 4, 3),    # Good Friday
-        date(2026, 5, 25),   # Memorial Day
-        date(2026, 6, 19),   # Juneteenth
-        date(2026, 7, 3),    # Independence Day (observed)
-        date(2026, 9, 7),    # Labor Day
-        date(2026, 11, 26),  # Thanksgiving
-        date(2026, 12, 25),  # Christmas
-    }
-
-    return check_date in holidays
-
-
-def is_kr_market_holiday(check_date: date = None) -> bool:
-    """한국 증시 휴장일 체크 (KOSPI/KOSDAQ) — 토/일 + 공휴일"""
-    if check_date is None:
-        check_date = date.today()
-
-    # 주말은 무조건 휴장
-    if check_date.weekday() >= 5:
-        return True
-
-    # 2025-2026 한국 증시 공휴일
-    holidays = {
-        # 2025
-        date(2025, 1, 1),    # 신정
-        date(2025, 1, 28),   # 설날 연휴
-        date(2025, 1, 29),   # 설날
-        date(2025, 1, 30),   # 설날 연휴
-        date(2025, 3, 1),    # 삼일절
-        date(2025, 5, 5),    # 어린이날
-        date(2025, 5, 6),    # 어린이날 대체
-        date(2025, 6, 6),    # 현충일
-        date(2025, 8, 15),   # 광복절
-        date(2025, 10, 3),   # 개천절
-        date(2025, 10, 6),   # 추석 연휴
-        date(2025, 10, 7),   # 추석
-        date(2025, 10, 8),   # 추석 연휴
-        date(2025, 10, 9),   # 한글날
-        date(2025, 12, 25),  # 성탄절
-        # 2026
-        date(2026, 1, 1),    # 신정
-        date(2026, 2, 16),   # 설날 연휴
-        date(2026, 2, 17),   # 설날
-        date(2026, 2, 18),   # 설날 연휴
-        date(2026, 3, 1),    # 삼일절
-        date(2026, 5, 5),    # 어린이날
-        date(2026, 6, 6),    # 현충일
-        date(2026, 8, 15),   # 광복절
-        date(2026, 9, 24),   # 추석 연휴
-        date(2026, 9, 25),   # 추석
-        date(2026, 9, 26),   # 추석 연휴
-        date(2026, 10, 3),   # 개천절
-        date(2026, 10, 9),   # 한글날
-        date(2026, 12, 25),  # 성탄절
-    }
-
-    return check_date in holidays
-
-
-def get_trading_config() -> tuple[bool, str]:
-    """
-    환경변수에서 거래 모드 + 계좌번호 결정
-
-    GitHub Actions Variables/Secrets:
-      PAPER_TRADING    : "true" (모의) / "false" (실전)  [Variable]
-      PAPER_ACCOUNT_NO : 모의투자 계좌번호               [Secret]
-      REAL_ACCOUNT_NO  : 실전투자 계좌번호               [Secret]
-
-    Returns:
-        (paper_trading: bool, account_no: str)
-    """
-    paper_trading = os.environ.get('PAPER_TRADING', 'true').strip().lower() != 'false'
-    if paper_trading:
-        account_no = os.environ.get('PAPER_ACCOUNT_NO', '50163140')
-    else:
-        account_no = os.environ.get('REAL_ACCOUNT_NO', '72719450')
-
-    mode_str = "모의투자" if paper_trading else "실전투자"
-    logger.info(f"Trading mode: {mode_str} / account: {account_no}")
-    return paper_trading, account_no
+def seconds_until_opening_scan(market: str, now: datetime = None) -> float:
+    """개장 30분 뒤까지 남은 시간(초). 이미 지났으면 0."""
+    now = market_now(market, now)
+    return max(0.0, (open_time(market, now) + timedelta(minutes=30) - now).total_seconds())
 
 
 def run_kr_swing_trading():
@@ -164,9 +63,8 @@ def run_kr_swing_trading():
     logger.info("=" * 70)
 
     try:
-        paper_trading, account_no = get_trading_config()
         from scripts.domestic_swing_bot import DomesticSwingBot
-        bot = DomesticSwingBot(paper_trading=paper_trading, account_no=account_no)
+        bot = DomesticSwingBot()
         bot.run_once(execute=True)
         logger.info("KR Swing trading completed")
         return True
@@ -182,10 +80,9 @@ def run_kr_scalping(continuous: bool = False):
     logger.info("=" * 70)
 
     try:
-        paper_trading, account_no = get_trading_config()
         from scripts.domestic_scalping_bot import DomesticScalpingBot
 
-        bot = DomesticScalpingBot(paper_trading=paper_trading, account_no=account_no)
+        bot = DomesticScalpingBot()
 
         logger.info("Loading KR scalping models...")
         models = bot.load_kr_models()
@@ -201,7 +98,7 @@ def run_kr_scalping(continuous: bool = False):
             bot.run_continuous(models, duration_minutes=duration,
                                interval_seconds=60, execute=True)
         else:
-            bot.run_scalping_cycle(models, execute=True)
+            bot.run_single_cycle(models)
 
         logger.info("KR Scalping completed")
         return True
@@ -214,7 +111,6 @@ def run_kr_scalping(continuous: bool = False):
 def run_kr_opening_scan_and_trade():
     """국내 장 시작 30분 대기 → 오프닝 서지 스캔 → 모델 학습 → 스캘핑"""
     import time as _time
-    from datetime import datetime, timezone
 
     logger.info("=" * 70)
     logger.info("KR OPENING SURGE SCALPING")
@@ -222,16 +118,10 @@ def run_kr_opening_scan_and_trade():
 
     results = {}
 
-    # 1. 장 시작(UTC 00:00) + 30분 = UTC 00:30까지 대기
-    now_utc = datetime.now(timezone.utc)
-    market_open_30m = now_utc.replace(hour=0, minute=30, second=0, microsecond=0)
-    # 이미 지났으면 다음 날 00:30이 아닌 즉시 진행
-    if now_utc >= market_open_30m:
-        logger.info(f"Already past KR 30min mark ({now_utc.strftime('%H:%M')} UTC). Proceeding.")
-    else:
-        wait_sec = (market_open_30m - now_utc).total_seconds()
-        logger.info(f"Waiting {wait_sec/60:.1f}min until KR 30min after open (UTC 00:30)...")
-        _time.sleep(wait_sec)
+    # 1. 개장 30분 뒤까지 대기
+    wait_sec = seconds_until_opening_scan('KR')
+    logger.info(f"Waiting {wait_sec/60:.1f}min until KR open + 30min")
+    _time.sleep(wait_sec)
 
     # 2. 국내 오프닝 서지 스캔
     logger.info("=" * 70)
@@ -313,7 +203,7 @@ def save_daily_report(results: dict, mode: str):
     # 기존 리포트가 있으면 병합 (같은 날 여러 번 실행 시)
     if os.path.exists(report_path):
         try:
-            with open(report_path) as f:
+            with open(report_path, encoding='utf-8') as f:
                 existing = json.load(f)
             if isinstance(existing, list):
                 existing.append(report)
@@ -325,7 +215,7 @@ def save_daily_report(results: dict, mode: str):
     else:
         report = [report]
 
-    with open(report_path, 'w') as f:
+    with open(report_path, 'w', encoding='utf-8') as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
 
     logger.info(f"Daily report saved: {report_path}")
@@ -352,41 +242,31 @@ def write_github_summary(results: dict, mode: str):
     fail = sum(1 for v in results.values() if not v)
     lines.append(f"**Result:** {ok} succeeded, {fail} failed")
 
-    with open(summary_file, 'a') as f:
+    with open(summary_file, 'a', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
 
 
-def load_env_from_github():
-    """GitHub Actions 환경변수에서 .env 파일 생성"""
-    env_path = os.path.join(PROJECT_ROOT, '.env')
-    if os.path.exists(env_path):
-        return
-
-    # GitHub Actions secrets → .env
-    env_vars = ['HT_API_KEY', 'HT_API_SECRET_KEY', 'HT_API_FK_KEY', 'HT_API_FK_SECRET_KEY']
-    lines = []
-    for var in env_vars:
-        val = os.environ.get(var, '')
-        if val:
-            lines.append(f"{var}={val}")
-
-    if lines:
-        with open(env_path, 'w') as f:
-            f.write('\n'.join(lines) + '\n')
-        logger.info(f"Created .env from environment variables ({len(lines)} keys)")
-
-
 def _ensure_swing_models_exist(tickers: list):
-    """모델이 없는 스윙 종목 자동 학습 (신규 종목 즉시 대응)"""
+    """모델이 없거나 오래된 스윙 종목 자동 학습"""
+    import pickle
+    from core.strategy import model_age_days
+    from scripts.auto_trading_bot import MAX_MODEL_AGE_DAYS
+
+    def usable(path):
+        if not os.path.exists(path):
+            return False
+        with open(path, 'rb') as f:
+            return model_age_days(pickle.load(f)) <= MAX_MODEL_AGE_DAYS
+
     models_dir = os.path.join(PROJECT_ROOT, 'models')
     missing = [
         t for t in tickers
-        if not os.path.exists(os.path.join(models_dir, f'{t.lower()}_top20_500d.pkl'))
+        if not usable(os.path.join(models_dir, f'{t.lower()}_top20_500d.pkl'))
     ]
     if not missing:
         logger.info(f"All {len(tickers)} swing models present")
         return
-    logger.info(f"Missing swing models for {len(missing)} tickers: {missing}")
+    logger.info(f"Missing or expired swing models for {len(missing)} tickers: {missing}")
     logger.info("Auto-training missing models...")
     try:
         from core.model_manager import SwingModelRetrainer
@@ -418,8 +298,7 @@ def run_swing_trading():
 
         logger.info(f"Active tickers: {len(tickers)}")
 
-        paper_trading, account_no = get_trading_config()
-        bot = AutoTradingBot(paper_trading=paper_trading, account_no=account_no)
+        bot = AutoTradingBot()
         bot.run_once(tickers=tickers, execute=True)
 
         # 거래 결과 기록
@@ -446,10 +325,9 @@ def run_scalping(continuous: bool = False):
     logger.info("=" * 70)
 
     try:
-        paper_trading, account_no = get_trading_config()
         from scripts.scalping_bot import ScalpingBot
 
-        bot = ScalpingBot(paper_trading=paper_trading, account_no=account_no)
+        bot = ScalpingBot()
 
         logger.info("Loading scalping models...")
         models = bot.load_scalping_models()
@@ -499,7 +377,6 @@ def run_model_refresh():
 def run_opening_scan_and_trade():
     """장 시작 30분 대기 → 오프닝 서지 스캔 → 모델 학습 → 스캘핑 연속 실행"""
     import time as _time
-    from datetime import datetime, timezone
 
     logger.info("=" * 70)
     logger.info("OPENING SURGE SCALPING")
@@ -507,17 +384,10 @@ def run_opening_scan_and_trade():
 
     results = {}
 
-    # 1. 장 시작 후 30분까지 대기
-    # 미국 장 시작 = UTC 14:30 → 30분 후 = UTC 15:00
-    now_utc = datetime.now(timezone.utc)
-    market_open_30m = now_utc.replace(hour=15, minute=0, second=0, microsecond=0)
-
-    if now_utc < market_open_30m:
-        wait_seconds = (market_open_30m - now_utc).total_seconds()
-        logger.info(f"Waiting {wait_seconds/60:.1f}min until 30min after market open (UTC 15:00)...")
-        _time.sleep(wait_seconds)
-    else:
-        logger.info(f"Already past 30min mark (now={now_utc.strftime('%H:%M')} UTC). Proceeding immediately.")
+    # 1. 개장 30분 뒤까지 대기
+    wait_sec = seconds_until_opening_scan('US')
+    logger.info(f"Waiting {wait_sec/60:.1f}min until US open + 30min")
+    _time.sleep(wait_sec)
 
     # 2. 오프닝 서지 스캔
     logger.info("=" * 70)
@@ -654,25 +524,17 @@ def main():
     logger.info(f"Sentirax started at {datetime.now()}")
     logger.info(f"Project: {PROJECT_ROOT}")
 
-    # 국내 모드 여부 판별
-    kr_mode = any([args.kr_swing, args.kr_scalping_continuous,
-                   args.kr_scalping_opening, args.kr_retrain])
-
-    if kr_mode:
-        # 한국 휴장일 체크
-        if is_kr_market_holiday():
-            logger.info(f"KR market is CLOSED today ({date.today()}). Skipping.")
-            write_github_summary({'holiday_skip': True}, 'KR Holiday')
+    # 거래가 포함된 실행만 휴장일에 건너뛴다. 날짜는 시장 현지 기준.
+    trading = {
+        'US': args.swing or args.scalping or args.scalping_continuous
+              or args.scalping_opening or args.all,
+        'KR': args.kr_swing or args.kr_scalping_continuous or args.kr_scalping_opening,
+    }
+    for market, requested in trading.items():
+        if requested and is_holiday(market, market_today(market)):
+            logger.info(f"{market} market is CLOSED ({market_today(market)}). Skipping.")
+            write_github_summary({'holiday_skip': True}, f'{market} Holiday')
             return
-    else:
-        # 미국 휴장일 체크
-        if is_us_market_holiday():
-            logger.info(f"US market is CLOSED today ({date.today()}). Skipping all trading.")
-            write_github_summary({'holiday_skip': True}, 'Holiday')
-            return
-
-    # GitHub Actions에서 실행 시 .env 생성
-    load_env_from_github()
 
     # 실행 모드 판별
     mode_parts = [k for k, v in vars(args).items() if v and k != 'all']

@@ -29,7 +29,7 @@ venv.bak/
 Thumbs.db
 
 # 테스트 파일
-test_*.py
+/test_*.py
 debug_*.py
 
 # 로그
@@ -111,3 +111,12 @@ __marimo__/
 
 # Claude Code
 .claude/
+
+# 토큰, 모의 계좌, 체크포인트
+state/
+logs/
+
+# 실행 산출물
+models/backup/
+results/daily_reports/
+results/performance/

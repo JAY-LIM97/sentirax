@@ -1,28 +1,32 @@
 @echo off
 chcp 65001 > nul
 cls
+cd /d "%~dp0"
 
 echo ========================================================================
-echo Sentirax Auto Trading Bot
+echo Sentirax US Swing Bot
 echo ========================================================================
 echo.
 echo Current Time: %date% %time%
 echo.
-echo WARNING: Paper Trading Mode
-echo WARNING: Real orders will be executed for TOP 20 stocks (14 qualified)
+if /i "%PAPER_TRADING%"=="false" (
+    echo *** LIVE MODE: REAL orders to Toss Securities ***
+) else (
+    echo Mode: PAPER unless .env sets PAPER_TRADING=false
+)
+echo Orders are placed only during US market hours.
 echo.
 echo Press any key to continue...
 pause > nul
 
-cd /d "%~dp0"
+set "VENV=.venv"
+if not exist "%VENV%\Scripts\python.exe" set "VENV=venv"
+if not exist "%VENV%\Scripts\python.exe" (
+    echo Virtual environment not found. See README.md Setup.
+    pause
+    exit /b 1
+)
 
-REM Activate virtual environment
-call venv\Scripts\activate.bat
-
-REM Run trading bot
-python scripts\auto_trading_bot.py
-
+"%VENV%\Scripts\python.exe" scripts\auto_trading_bot.py
 echo.
-echo.
-echo Execution complete! You can close this window.
 pause

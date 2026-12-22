@@ -8,12 +8,10 @@
 
 import sys
 import os
-import io
-import platform
 
-if platform.system() == 'Windows':
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -45,7 +43,6 @@ KR_UNIVERSE = [
     # 바이오 / 헬스케어 (3)
     ('207940', '207940.KS', '삼성바이오로직스'),
     ('068270', '068270.KS', '셀트리온'),
-    ('091990', '091990.KS', '셀트리온헬스케어'),
     # 금융 (5)
     ('105560', '105560.KS', 'KB금융'),
     ('055550', '055550.KS', '신한지주'),

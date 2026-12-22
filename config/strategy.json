@@ -1,9 +1,10 @@
 {
-  "_comment": "이 파일을 GitHub 웹에서 수정하면 봇이 다음 스캔 때 실시간 반영합니다",
+  "_comment": "이 PC의 파일을 수정하면 봇이 다음 스캔 때 반영합니다. 모의/실전은 여기가 아니라 환경 변수 PAPER_TRADING으로 정합니다. live_entry_approved는 신호를 검증한 뒤에만 true로 바꾸세요. false면 실전에서 신호로 새로 사지 않습니다(청산은 함)",
   "_updated": "2026-02-18",
 
   "swing": {
     "enabled": true,
+    "live_entry_approved": false,
     "max_positions": 14,
     "min_probability": 0.55,
     "order_quantity": 1,
@@ -14,6 +15,7 @@
 
   "scalping": {
     "enabled": true,
+    "live_entry_approved": false,
     "max_positions": 5,
     "min_probability": 0.55,
     "order_quantity": 1,
@@ -27,6 +29,7 @@
 
   "domestic_scalping": {
     "enabled": true,
+    "live_entry_approved": false,
     "max_positions": 5,
     "min_probability": 0.55,
     "order_quantity": 1,
@@ -39,6 +42,7 @@
 
   "domestic_swing": {
     "enabled": true,
+    "live_entry_approved": false,
     "max_positions": 10,
     "order_quantity": 1,
     "rsi_buy_threshold": 35,
@@ -60,15 +64,12 @@
     "scalping_step2_min_profit_pct": 1.0,
     "scalping_max_volume_targets": 5,
     "strong_signal_threshold": 0.70,
-    "strong_signal_swing_pct": 0.40,
-    "account_balance_usd": 200000,
-    "account_balance_krw": 30000000
+    "strong_signal_swing_pct": 0.40
   },
 
   "risk": {
     "max_daily_loss_pct": -10.0,
     "max_total_positions": 20,
-    "stop_all_trading": false,
-    "paper_trading": true
+    "stop_all_trading": false
   }
 }

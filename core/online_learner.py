@@ -96,9 +96,7 @@ class OnlineLearner:
         실거래 결과로 partial_fit 업데이트 + 블렌딩 성과 기록.
 
         레이블 결정:
-          TP           → 1  (익절 = 올바른 매수)
-          SL           → 0  (손절 = 잘못된 매수)
-          TIMEOUT/기타 → pnl > 0이면 1, 아니면 0
+          TP → 1, 그 외(SL, TIMEOUT, 마감 청산) → 0
 
         Args:
             X_entry_raw: 진입 시점 피처 배열 (unscaled, shape=(1, n))
@@ -113,12 +111,8 @@ class OnlineLearner:
         if not self.is_ready():
             return False
 
-        if reason == 'TP':
-            label = 1
-        elif reason == 'SL':
-            label = 0
-        else:
-            label = 1 if pnl_pct > 0 else 0
+        # 초기 학습의 라벨과 같은 뜻이어야 한다: 익절에 닿았으면 1, 아니면 0
+        label = int(reason == 'TP')
 
         try:
             X_scaled = self.scaler.transform(X_entry_raw)
@@ -232,7 +226,6 @@ class OnlineLearner:
                 tol=1e-3,
                 random_state=42,
                 learning_rate='optimal',
-                class_weight='balanced',
                 alpha=1e-4,             # L2 정규화
             )
             self.model.fit(X_scaled, y_all)

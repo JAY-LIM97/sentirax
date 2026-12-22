@@ -1,29 +1,32 @@
 @echo off
 chcp 65001 > nul
 cls
+cd /d "%~dp0"
 
 echo ========================================================================
-echo Sentirax Scalping Bot v1.0
+echo Sentirax US Scalping Bot
 echo ========================================================================
 echo.
 echo Current Time: %date% %time%
 echo.
-echo WARNING: Paper Trading Mode
-echo WARNING: Scalping bot for surging stocks (11 models)
-echo WARNING: TP/SL auto-managed per model
+if /i "%PAPER_TRADING%"=="false" (
+    echo *** LIVE MODE: REAL orders to Toss Securities ***
+) else (
+    echo Mode: PAPER unless .env sets PAPER_TRADING=false
+)
+echo TP/SL are managed only while this window is running.
 echo.
 echo Press any key to continue...
 pause > nul
 
-cd /d "%~dp0"
+set "VENV=.venv"
+if not exist "%VENV%\Scripts\python.exe" set "VENV=venv"
+if not exist "%VENV%\Scripts\python.exe" (
+    echo Virtual environment not found. See README.md Setup.
+    pause
+    exit /b 1
+)
 
-REM Activate virtual environment
-call venv\Scripts\activate.bat
-
-REM Run scalping bot
-python scripts\scalping_bot.py
-
+"%VENV%\Scripts\python.exe" scripts\scalping_bot.py
 echo.
-echo.
-echo Execution complete! You can close this window.
 pause

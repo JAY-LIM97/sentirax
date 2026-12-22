@@ -78,14 +78,16 @@ chmod +x cloud/setup_oracle.sh
 nano ~/sentirax/.env
 ```
 
-아래 내용 입력 (로컬 PC의 .env 내용 복사):
+`cloud/.env.example`을 참고해 입력합니다. 처음에는 모의로 두세요:
 
 ```
-HT_API_FK_KEY=PSg5opYg...
-HT_API_FK_SECRET_KEY=twclzFEZ...
-HT_API_KEY=PSRZzPgv...
-HT_API_SECRET_KEY=z85qLDOK...
+PAPER_TRADING=true
+TOSS_KEY_FILE=/home/ubuntu/keys/toss.txt
 ```
+
+키 파일은 저장소 밖에 두고 `chmod 600`으로 보호합니다. 실전으로 쓰려면 이 서버의 고정 공인 IP를
+토스증권 WTS 설정 > Open API > 허용 IP 관리에 등록해야 합니다. 토큰은 키당 1개만 유효하므로
+PC와 서버에서 같은 키를 동시에 쓰지 마세요.
 
 저장: `Ctrl+O` → `Enter` → `Ctrl+X`
 

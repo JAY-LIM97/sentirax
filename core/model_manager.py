@@ -13,18 +13,17 @@ import json
 import pickle
 import shutil
 from datetime import datetime, timedelta
-from typing import Optional
 
 import pandas as pd
 import numpy as np
 import yfinance as yf
 from sklearn.linear_model import LogisticRegression
-from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import accuracy_score, f1_score
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from core.backtest import swing_backtest
 from core.feature_engineer import FeatureEngineer
+from core.swing_data import SWING_TICKERS, load_swing_frame
 
 
 class PerformanceTracker:
@@ -208,7 +207,7 @@ class PerformanceTracker:
                 scores[key] = score_data
 
         # 저장
-        with open(self.model_scores_file, 'w') as fp:
+        with open(self.model_scores_file, 'w', encoding='utf-8') as fp:
             json.dump(scores, fp, indent=2)
 
         return scores
@@ -239,7 +238,7 @@ class PerformanceTracker:
 
         # 모델 점수
         if os.path.exists(self.model_scores_file):
-            with open(self.model_scores_file) as fp:
+            with open(self.model_scores_file, encoding='utf-8') as fp:
                 scores = json.load(fp)
 
             if scores:
@@ -268,211 +267,65 @@ class SwingModelRetrainer:
         self.data_dir = os.path.join(base_dir, 'data')
         self.engineer = FeatureEngineer(label_threshold=1.0)
 
-        self.TOP20_TICKERS = [
-            'NVDA', 'AAPL', 'GOOGL', 'MSFT', 'AMZN', 'META', 'TSLA', 'AVGO',
-            'WMT', 'LLY', 'JPM', 'XOM', 'JNJ', 'ORCL', 'COST', 'ABBV',
-            'HD', 'BAC', 'PG', 'CVX'
-        ]
-
-    def collect_fresh_data(self, ticker: str, days: int = 500) -> pd.DataFrame:
-        """최신 데이터 수집"""
-        try:
-            end_date = datetime.now()
-            start_date = end_date - timedelta(days=int(days * 1.5))
-
-            stock = yf.Ticker(ticker)
-            df_stock = stock.history(start=start_date, end=end_date)
-
-            if df_stock.empty:
-                return None
-
-            df = pd.DataFrame({
-                'Close': df_stock['Close'],
-                'Volume': df_stock['Volume']
-            })
-
-            # 매크로 지표
-            macros = {
-                'vix': '^VIX', 'treasury_10y': '^TNX',
-                'oil': 'CL=F', 'nasdaq': '^IXIC', 'sp500': '^GSPC'
-            }
-
-            for name, symbol in macros.items():
-                try:
-                    macro = yf.Ticker(symbol)
-                    df_macro = macro.history(start=start_date, end=end_date)
-                    df[name] = df_macro['Close'].reindex(df.index, method='ffill')
-                except Exception:
-                    df[name] = np.nan
-
-            # 기술 지표
-            delta = df['Close'].diff()
-            gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-            loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-            rs = gain / loss
-            df['rsi'] = 100 - (100 / (1 + rs))
-
-            for period in [5, 20, 50]:
-                df[f'ma_{period}'] = df['Close'].rolling(window=period).mean()
-
-            df['volume_ratio'] = df['Volume'] / df['Volume'].rolling(window=20).mean()
-            df['volume_ma_5'] = df['Volume'].rolling(window=5).mean()
-            df['volume_ma_20'] = df['Volume'].rolling(window=20).mean()
-            df['volume_trend'] = (df['volume_ma_5'] / df['volume_ma_20']).fillna(1)
-            df['next_day_return'] = df['Close'].pct_change().shift(-1) * 100
-
-            # 변화율 컬럼 초기화 (feature_engineer.py에서 계산)
-            df['vix_change'] = None
-            df['treasury_10y_change'] = None
-            df['oil_change'] = None
-            df['nasdaq_change'] = None
-            df['sp500_change'] = None
-
-            df = df.dropna(subset=['ma_50'])
-
-            return df
-
-        except Exception as e:
-            print(f"  Data collection error for {ticker}: {e}")
-            return None
+        self.TOP20_TICKERS = SWING_TICKERS
 
     def retrain_single(self, ticker: str, tracker: PerformanceTracker = None) -> dict:
-        """단일 종목 모델 재학습"""
+        """
+        마지막 20% 기간으로 평가한 뒤 전체 자료로 다시 학습해 저장한다.
 
+        평가에는 모든 거래일을 쓴다. 1% 이상 움직인 날만 고르면 미래를 보고 고른 것이 된다.
+        """
         print(f"\n  [{ticker}] Retraining...")
-
-        # 1. 최신 데이터 수집
-        df = self.collect_fresh_data(ticker)
-        if df is None or len(df) < 100:
+        df = load_swing_frame(ticker, 750)
+        if df is None or len(df) < 200:
             print(f"  [{ticker}] Insufficient data")
             return {'ticker': ticker, 'success': False, 'reason': 'no_data'}
 
-        df.index = pd.to_datetime(df.index, utc=True).tz_localize(None)
-
-        # 2. Feature Engineering
-        X_clean, y_clean = self.engineer.prepare_ml_data(df)
-        df_clean = df.loc[X_clean.index]
-        feature_cols = X_clean.columns.tolist()
-
-        if len(X_clean) < 50:
-            print(f"  [{ticker}] Too few samples: {len(X_clean)}")
+        X, y = self.engineer.prepare_ml_data(df)
+        columns = X.columns.tolist()
+        every_day = self.engineer.create_features(df)[columns]
+        every_day = every_day[every_day.notna().all(axis=1)]
+        test = every_day.iloc[int(len(every_day) * 0.8):]
+        # 평가 첫날 직전의 라벨은 평가 구간 가격으로 정해지므로 하루 비운다
+        fit = X[X.index < every_day.index[every_day.index.get_loc(test.index[0]) - 1]]
+        if len(fit) < 50 or y[fit.index].nunique() < 2:
+            print(f"  [{ticker}] Too few samples: {len(fit)}")
             return {'ticker': ticker, 'success': False, 'reason': 'few_samples'}
 
-        # 3. Train/Test Split (80/20)
-        split_idx = int(len(X_clean) * 0.8)
-        X_train, X_test = X_clean.iloc[:split_idx], X_clean.iloc[split_idx:]
-        y_train, y_test = y_clean.iloc[:split_idx], y_clean.iloc[split_idx:]
-        df_test = df_clean.iloc[split_idx:]
+        scaler, model = self._fit(fit, y[fit.index])
+        prob = pd.Series(model.predict_proba(scaler.transform(test))[:, 1], index=test.index)
+        score = swing_backtest(prob, df['Open'].reindex(test.index))
+        print(f"  [{ticker}] 평가 {score['days']}일: AUC {score['auc']:.3f}, "
+              f"전략 {score['strategy_return']:+.1f}% / 보유 {score['hold_return']:+.1f}% (비용 후)")
 
-        # 4. 정규화 + 학습
-        scaler = StandardScaler()
-        X_train_scaled = scaler.fit_transform(X_train)
-        X_test_scaled = scaler.transform(X_test)
+        path = os.path.join(self.models_dir, f'{ticker.lower()}_top20_500d.pkl')
+        if os.path.exists(path):
+            backup_dir = os.path.join(self.models_dir, 'backup')
+            os.makedirs(backup_dir, exist_ok=True)
+            stamp = datetime.now().strftime('%Y%m%d')
+            shutil.copy2(path, os.path.join(backup_dir, f'{ticker.lower()}_top20_500d_{stamp}.pkl'))
 
-        model = LogisticRegression(random_state=42, max_iter=1000)
-        model.fit(X_train_scaled, y_train)
-
-        # 5. 평가
-        y_pred = model.predict(X_test_scaled)
-        accuracy = accuracy_score(y_test, y_pred)
-        f1 = f1_score(y_test, y_pred, zero_division=0)
-
-        # 백테스팅
-        df_test_copy = df_test.copy()
-        df_test_copy['prediction'] = y_pred
-        df_test_copy['actual_return'] = df_test_copy['Close'].pct_change().shift(-1) * 100
-        df_test_copy['strategy_return'] = 0.0
-        df_test_copy.loc[df_test_copy['prediction'] == 1, 'strategy_return'] = df_test_copy['actual_return']
-
-        ml_return = (1 + df_test_copy['strategy_return'] / 100).prod() - 1
-        ml_return_pct = ml_return * 100
-        bh_return_pct = (df_test['Close'].iloc[-1] / df_test['Close'].iloc[0] - 1) * 100
-
-        # 6. 기존 모델과 비교
-        old_model_path = os.path.join(self.models_dir, f'{ticker.lower()}_top20_500d.pkl')
-        old_accuracy = 0
-        old_ml_return = -999
-
-        if os.path.exists(old_model_path):
-            with open(old_model_path, 'rb') as f:
-                old_data = pickle.load(f)
-            old_perf = old_data.get('performance', {})
-            old_accuracy = old_perf.get('test_accuracy', 0)
-            old_ml_return = old_perf.get('ml_return', -999)
-
-        # 7. 성과 점수 반영
-        model_score = 50
-        if tracker:
-            score_data = tracker.get_model_score(ticker, 'swing')
-            model_score = score_data['score']
-
-        # 8. 교체 결정
-        # 새 모델이 기존보다 나으면 교체, 아니면 유지
-        new_is_better = (
-            (accuracy >= 0.45 and ml_return_pct > -15) and  # 최소 기준
-            (accuracy >= old_accuracy - 0.02 or ml_return_pct > old_ml_return)  # 기존보다 비슷하거나 나음
-        )
-
-        # 실전 성과가 나쁘면 (score < 30) 강제 재학습
-        force_retrain = model_score < 30
-
-        should_save = new_is_better or force_retrain
-
-        result = {
-            'ticker': ticker,
-            'success': True,
-            'new_accuracy': accuracy,
-            'new_ml_return': ml_return_pct,
-            'old_accuracy': old_accuracy,
-            'old_ml_return': old_ml_return,
-            'model_score': model_score,
-            'replaced': should_save,
-            'reason': 'better' if new_is_better else ('forced' if force_retrain else 'kept_old')
-        }
-
-        if should_save:
-            # 기존 모델 백업
-            if os.path.exists(old_model_path):
-                backup_dir = os.path.join(self.models_dir, 'backup')
-                os.makedirs(backup_dir, exist_ok=True)
-                date_str = datetime.now().strftime('%Y%m%d')
-                backup_path = os.path.join(backup_dir, f'{ticker.lower()}_top20_500d_{date_str}.pkl')
-                shutil.copy2(old_model_path, backup_path)
-
-            # 새 모델 저장
-            model_data = {
-                'model': model,
-                'scaler': scaler,
-                'feature_names': feature_cols,
+        scaler, model = self._fit(X, y)
+        with open(path, 'wb') as f:
+            pickle.dump({
+                'model': model, 'scaler': scaler, 'feature_names': columns,
                 'train_date': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
                 'performance': {
-                    'train_samples': len(X_train),
-                    'test_samples': len(X_test),
-                    'test_accuracy': accuracy,
-                    'test_f1': f1,
-                    'ml_return': ml_return_pct,
-                    'bh_return': bh_return_pct,
-                    'excess_return': ml_return_pct - bh_return_pct,
+                    'train_samples': len(fit), 'test_samples': score['days'],
+                    'test_accuracy': score['accuracy'], 'auc': score['auc'],
+                    'ml_return': score['strategy_return'], 'bh_return': score['hold_return'],
+                    'excess_return': score['strategy_return'] - score['hold_return'],
+                    'num_trades': score['num_trades'],
                 },
-                'retrain_info': {
-                    'replaced': True,
-                    'reason': result['reason'],
-                    'old_accuracy': old_accuracy,
-                    'old_ml_return': old_ml_return,
-                    'model_score': model_score
-                }
-            }
+            }, f)
+        return {'ticker': ticker, 'success': True, 'replaced': True, 'reason': 'retrained',
+                'new_accuracy': score['accuracy'], 'new_auc': score['auc'],
+                'new_ml_return': score['strategy_return'], 'hold_return': score['hold_return']}
 
-            with open(old_model_path, 'wb') as f:
-                pickle.dump(model_data, f)
-
-            action = "REPLACED" if new_is_better else "FORCE-REPLACED"
-            print(f"  [{ticker}] {action}: acc {old_accuracy*100:.1f}% -> {accuracy*100:.1f}%, "
-                  f"ret {old_ml_return:+.1f}% -> {ml_return_pct:+.1f}%")
-        else:
-            print(f"  [{ticker}] KEPT: old acc={old_accuracy*100:.1f}% >= new={accuracy*100:.1f}%")
-
-        return result
+    @staticmethod
+    def _fit(X, y):
+        scaler = StandardScaler().fit(X)
+        return scaler, LogisticRegression(max_iter=1000).fit(scaler.transform(X), y)
 
     def retrain_all(self, tracker: PerformanceTracker = None) -> list:
         """전체 종목 재학습"""
@@ -489,22 +342,15 @@ class SwingModelRetrainer:
 
         # 요약
         success = [r for r in results if r['success']]
-        replaced = [r for r in success if r.get('replaced', False)]
-        kept = [r for r in success if not r.get('replaced', False)]
-
         print(f"\n{'='*70}")
-        print(f"  RETRAIN SUMMARY")
-        print(f"{'='*70}")
-        print(f"  Total: {len(self.TOP20_TICKERS)}")
-        print(f"  Success: {len(success)}")
-        print(f"  Replaced: {len(replaced)} models")
-        print(f"  Kept old: {len(kept)} models")
-
-        if replaced:
-            print(f"\n  Replaced models:")
-            for r in replaced:
-                print(f"    {r['ticker']}: acc {r['old_accuracy']*100:.1f}%->{r['new_accuracy']*100:.1f}%, "
-                      f"ret {r['old_ml_return']:+.1f}%->{r['new_ml_return']:+.1f}% ({r['reason']})")
+        print(f"  재학습 {len(success)}/{len(results)}종목")
+        if success:
+            beat = sum(r['new_ml_return'] > r['hold_return'] for r in success)
+            print(f"  평균 AUC {np.nanmean([r['new_auc'] for r in success]):.3f} (0.5는 우위 없음)")
+            print(f"  평균 전략 {np.mean([r['new_ml_return'] for r in success]):+.1f}% / "
+                  f"보유 {np.mean([r['hold_return'] for r in success]):+.1f}% (비용 후), "
+                  f"보유보다 나은 종목 {beat}개")
+        print('=' * 70)
 
         # 결과 저장
         results_dir = os.path.join(self.base_dir, 'results', 'performance')
@@ -529,13 +375,13 @@ class ModelAutoSwitcher:
     def load_config(self) -> dict:
         """활성 모델 설정 로드"""
         if os.path.exists(self.config_file):
-            with open(self.config_file) as f:
+            with open(self.config_file, encoding='utf-8') as f:
                 return json.load(f)
         return {}
 
     def save_config(self, config: dict):
         """활성 모델 설정 저장"""
-        with open(self.config_file, 'w') as f:
+        with open(self.config_file, 'w', encoding='utf-8') as f:
             json.dump(config, f, indent=2)
 
     def evaluate_and_switch(self, tracker: PerformanceTracker) -> dict:
